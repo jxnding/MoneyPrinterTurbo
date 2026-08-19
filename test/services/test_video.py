@@ -4,6 +4,7 @@ import sys
 import tempfile
 import types
 import unittest
+import numpy as np
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -62,6 +63,143 @@ class TestVideoService(unittest.TestCase):
         config.app.update(self.original_app_config)
         vd._runtime_disabled_video_codecs.clear()
         vd._ffmpeg_encoder_exists.cache_clear()
+
+    def test_subtitle_pop_canvas_has_transparent_headroom(self):
+        source = ImageClip(np.zeros((24, 80, 3), dtype=np.uint8)).with_start(5).with_duration(1)
+        canvas = vd._subtitle_animation_canvas(source)
+        animated = vd._subtitle_caption_pop(source)
+        self.assertGreater(canvas.w, source.w)
+        self.assertGreater(canvas.h, source.h)
+        self.assertGreater(animated.w, source.w)
+        self.assertGreater(animated.h, source.h)
+        self.assertEqual(animated.start, 5)
+        self.assertEqual(animated.end, 6)
+        self.assertIsNotNone(canvas.mask)
+        source.close()
+        canvas.close()
+        animated.close()
+
+    def test_subtitle_pop_canvas_renders_inside_later_cue(self):
+        source = ImageClip(np.full((24, 80, 3), 255, dtype=np.uint8)).with_start(5).with_duration(1)
+        animated = vd._subtitle_caption_pop(source)
+        outer = vd.CompositeVideoClip([animated], size=(200, 100)).with_duration(7)
+        self.assertEqual(np.count_nonzero(outer.get_frame(4.99)), 0)
+        self.assertGreater(np.count_nonzero(outer.get_frame(5.1)), 0)
+        outer.close()
+        animated.close()
+        source.close()
+
+    def test_word_pop_timeline_uses_relative_child_times_for_later_cues(self):
+        timeline = vd._subtitle_word_pop_timeline(
+            start_time=5.0, end_time=9.0, unit_count=4, max_units=4
+        )
+        self.assertEqual(len(timeline), 4)
+        self.assertEqual(timeline[0][2:4], (5.0, 6.0))
+        self.assertEqual(timeline[-1][2:4], (8.0, 9.0))
+        self.assertEqual(timeline[0][4:6], (0.0, 1.0))
+        self.assertEqual(timeline[-1][4:6], (3.0, 4.0))
+
+    def test_word_pop_timeline_groups_only_after_density_bound(self):
+        timeline = vd._subtitle_word_pop_timeline(
+            start_time=5.0, end_time=9.0, unit_count=7, max_units=4
+        )
+        self.assertEqual([entry[0] for entry in timeline], [0, 0, 0, 0, 1, 1, 1])
+        self.assertEqual(timeline[4][4], 2.0)
+        self.assertEqual(timeline[4][5], 8 / 3)
+        self.assertEqual(timeline[3][5], timeline[4][4])
+
+    def test_word_pop_previous_unit_stays_static_after_next_reveals(self):
+        timeline = vd._subtitle_word_pop_timeline(
+            start_time=2.0, end_time=6.0, unit_count=4, max_units=4
+        )
+        first = timeline[0]
+        second = timeline[1]
+        group_end = timeline[-1][5]
+        self.assertEqual(first[5], second[4])
+        self.assertGreater(group_end, second[5])
+        # The first unit's static layer starts exactly when its pop ends and
+        # remains active through the group, so its geometry/opacity is not
+        # replaced by a cumulative-caption redraw when the next unit enters.
+        self.assertEqual((first[5], group_end), (1.0, 4.0))
+
+        first_clip = ImageClip(np.full((12, 20, 3), 255, dtype=np.uint8))
+        first_static = first_clip.with_start(first[5]).with_duration(group_end - first[5])
+        second_clip = ImageClip(np.full((12, 20, 3), 180, dtype=np.uint8)).with_start(second[4])
+        second_clip = second_clip.with_duration(second[5] - second[4])
+        second_pop = vd._subtitle_caption_pop(second_clip)
+        composite = vd.CompositeVideoClip(
+            [
+                first_static.with_position((0, 0)),
+                second_pop.with_position((50, 0)),
+            ],
+            size=(100, 40),
+        )
+        first_before = composite.get_frame(1.1)[:12, :20].copy()
+        first_after = composite.get_frame(2.1)[:12, :20].copy()
+        np.testing.assert_array_equal(first_before, first_after)
+        self.assertEqual(first_static.size, (20, 12))
+        composite.close()
+        second_pop.close()
+        second_clip.close()
+        first_static.close()
+        first_clip.close()
+
+    def test_word_pop_safe_geometry_contains_first_and_last_canvas(self):
+        widths = [31, 47, 29]
+        heights = [18, 22, 18]
+        for horizontal_padding in (0, 12):  # no background and rounded background
+            (
+                base_width,
+                base_height,
+                stage_width,
+                stage_height,
+                stage_padding_x,
+                stage_padding_y,
+            ) = vd._subtitle_word_pop_safe_geometry(
+                widths, heights, spacing=5, horizontal_padding=horizontal_padding, vertical_padding=8
+            )
+            positions = vd._subtitle_word_pop_x_positions(
+                widths, 5, base_width, rtl=False
+            )
+            for width, height, x in zip(widths, heights, positions):
+                canvas_width = int(np.ceil(width * 1.48))
+                left = stage_padding_x + x - (canvas_width - width) / 2
+                right = left + canvas_width
+                canvas_height = int(np.ceil(height * 1.48))
+                top = stage_padding_y + (base_height - height) / 2 - (canvas_height - height) / 2
+                bottom = top + canvas_height
+                self.assertGreaterEqual(left, 0)
+                self.assertLessEqual(right, stage_width)
+                self.assertGreaterEqual(top, 0)
+                self.assertLessEqual(bottom, stage_height)
+
+    def test_word_pop_uses_first_strong_rtl_direction_for_visual_order(self):
+        self.assertTrue(vd._subtitle_first_strong_is_rtl("... שלום"))
+        self.assertFalse(vd._subtitle_first_strong_is_rtl("... hello"))
+        widths = [20, 30, 25]
+        ltr = vd._subtitle_word_pop_x_positions(widths, 4, 100, rtl=False)
+        rtl = vd._subtitle_word_pop_x_positions(widths, 4, 100, rtl=True)
+        self.assertLess(ltr[0], ltr[-1])
+        self.assertGreater(rtl[0], rtl[-1])
+
+    def test_word_pop_keeps_joining_rtl_words_shaped(self):
+        spans = vd._subtitle_word_pop_spans("سلام بالعالم", "characters")
+        self.assertEqual([span[2] for span in spans], ["سلام", "بالعالم"])
+
+    def test_word_pop_attaches_closing_punctuation_to_the_previous_character(self):
+        spans = vd._subtitle_word_pop_spans("春天来了。", "characters")
+        self.assertEqual([span[2] for span in spans], ["春", "天", "来", "了。"])
+
+    def test_subtitle_pop_canvas_preserves_rounded_background_geometry(self):
+        background = vd._rounded_subtitle_background_clip(
+            width=80, height=30, color="#123456", alpha=200, radius=12
+        ).with_duration(1)
+        animated = vd._subtitle_caption_pop(background)
+        frame = animated.get_frame(0)
+        self.assertEqual(frame.shape[:2], (animated.h, animated.w))
+        self.assertEqual(frame.shape[2], 3)
+        animated.close()
+        background.close()
 
     def test_delete_files_deduplicates_paths_and_ignores_missing_files(self):
         """

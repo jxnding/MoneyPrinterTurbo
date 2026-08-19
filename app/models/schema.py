@@ -134,6 +134,7 @@ class VideoParams(BaseModel):
     # overrides these for new tasks so old task payloads remain reproducible.
     subtitle_segment_mode: Literal["sentence", "auto", "words", "characters"] = "sentence"
     subtitle_segment_size: int = Field(default=4, ge=1, le=12)
+    subtitle_animation: Literal["none", "caption_pop", "word_pop"] = "none"
 
     font_size: int = 60
     stroke_color: Optional[str] = "#000000"
@@ -191,6 +192,7 @@ class SubtitleRequest(BaseModel):
     rounded_subtitle_background: bool = False
     subtitle_segment_mode: Literal["sentence", "auto", "words", "characters"] = "sentence"
     subtitle_segment_size: int = Field(default=4, ge=1, le=12)
+    subtitle_animation: Literal["none", "caption_pop", "word_pop"] = "none"
     font_size: int = 60
     stroke_color: Optional[str] = "#000000"
     stroke_width: float = 1.5

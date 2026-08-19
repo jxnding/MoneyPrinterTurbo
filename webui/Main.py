@@ -118,6 +118,7 @@ DEFAULT_SUBTITLE_SETTINGS = {
     "rounded_subtitle_background": False,
     "subtitle_segment_mode": "auto",
     "subtitle_segment_size": 4,
+    "subtitle_animation": "word_pop",
 }
 LOCAL_MATERIAL_EXTENSIONS = {
     ".mp4",
@@ -434,6 +435,9 @@ def _initialize_session_state():
         "subtitle_enabled_checkbox": _saved_ui_bool("subtitle_enabled", True),
         "subtitle_segment_size_slider": _saved_ui_number(
             "subtitle_segment_size", 4, 1, 12, int
+        ),
+        "subtitle_animation_select": _saved_ui_choice(
+            "subtitle_animation", ["none", "caption_pop", "word_pop"], "word_pop"
         ),
         "stroke_color_picker": _saved_ui_color("stroke_color", "#000000"),
         "stroke_width_slider": _saved_ui_number(
@@ -1506,6 +1510,9 @@ def _apply_pending_task_restore():
     st.session_state["subtitle_segment_size_slider"] = min(
         12, max(1, int(params.get("subtitle_segment_size", 4)))
     )
+    _set_stable_widget_value(
+        "subtitle_animation_select", params.get("subtitle_animation") or "none"
+    )
 
     st.session_state.pop("local_video_materials_uploader", None)
     # 历史任务只保存素材路径，不能保证这些文件在当前环境仍然存在。
@@ -2196,6 +2203,9 @@ def reset_subtitle_settings():
     st.session_state["subtitle_segment_size_slider"] = defaults[
         "subtitle_segment_size"
     ]
+    _set_stable_widget_value(
+        "subtitle_animation_select", defaults["subtitle_animation"]
+    )
 
     # 同步会持久化的 UI 选项，确保恢复后刷新页面仍保持默认设置。
     for key in (
@@ -2212,6 +2222,7 @@ def reset_subtitle_settings():
         "rounded_subtitle_background",
         "subtitle_segment_mode",
         "subtitle_segment_size",
+        "subtitle_animation",
     ):
         _set_runtime_config("ui", key, defaults[key])
 
@@ -5435,6 +5446,28 @@ def _render_subtitle_settings(panel, params):
             _set_runtime_config(
                 "ui", "subtitle_segment_size", params.subtitle_segment_size
             )
+
+            animation_modes = [
+                (tr("Subtitle Animation None"), "none"),
+                (tr("Subtitle Animation Caption Pop"), "caption_pop"),
+                (tr("Subtitle Animation Word Pop"), "word_pop"),
+            ]
+            saved_animation = _saved_ui_choice(
+                "subtitle_animation",
+                [value for _, value in animation_modes],
+                DEFAULT_SUBTITLE_SETTINGS["subtitle_animation"],
+            )
+            params.subtitle_animation = stable_selectbox(
+                tr("Subtitle Animation"),
+                options=[value for _, value in animation_modes],
+                default_value=saved_animation,
+                key="subtitle_animation_select",
+                format_func=lambda value: dict(
+                    (value, label) for label, value in animation_modes
+                )[value],
+                disabled=subtitle_settings_disabled,
+            )
+            _set_runtime_config("ui", "subtitle_animation", params.subtitle_animation)
 
             if video.subtitle_colors_are_indistinguishable(params):
                 # 同色配置仍然是合法的用户选择，因此只在字幕设置区域就近提示，

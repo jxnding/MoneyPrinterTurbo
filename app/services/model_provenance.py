@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
+import json
 from typing import Any
 
 from app.config import config
@@ -18,6 +20,37 @@ def normalize_model_identity(value: Any) -> dict[str, str] | None:
     if not provider or not model or len(provider) > 128 or len(model) > 256:
         return None
     return {"provider": provider, "model": model}
+
+
+def normalize_font_recommendation_metadata(value: Any) -> dict[str, Any] | None:
+    """Normalize trusted, ephemeral WebUI recommendation provenance.
+
+    This is deliberately separate from ``VideoParams``.  API/Redis payloads
+    can carry only normal task parameters and the frozen LLM identity; the
+    WebUI worker may pass this small in-memory proof of a recommendation call.
+    The reason is UI-only and is intentionally not propagated to task state or
+    artifacts.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    font_name = str(value.get("font_name") or "").strip()
+    provider = str(value.get("provider") or "").strip().lower()
+    model = str(value.get("model") or "").strip()
+    if (
+        not font_name
+        or not provider
+        or not model
+        or len(font_name) > 255
+        or len(provider) > 128
+        or len(model) > 256
+    ):
+        return None
+    return {
+        "font_name": font_name,
+        "provider": provider,
+        "model": model,
+        "used": bool(value.get("used", True)),
+    }
 
 
 def resolve_effective_model(app_config: Mapping[str, Any] | None = None) -> dict[str, str]:
@@ -252,3 +285,15 @@ def sanitize_model_usage(value: Any) -> list[dict[str, Any]]:
             }
         )
     return result
+
+
+def public_config_fingerprint(app_config: Mapping[str, Any] | None = None) -> str:
+    """Hash non-secret runtime settings for ephemeral cache invalidation only."""
+    runtime_config = app_config if app_config is not None else config.app
+    public_values = {
+        str(key): value
+        for key, value in runtime_config.items()
+        if not any(token in str(key).lower() for token in ("key", "token", "secret", "password"))
+    }
+    encoded = json.dumps(public_values, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

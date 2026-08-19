@@ -1159,6 +1159,65 @@ class TestTaskService(unittest.TestCase):
             "RuntimeError: provider connection reset",
         )
 
+    def test_font_recommendation_usage_requires_trusted_ephemeral_metadata(self):
+        """Only WebUI worker metadata can attribute an applied recommendation."""
+        params = VideoParams(
+            video_subject="Coffee",
+            video_script="A short script.",
+            font_name="BeVietnamPro-Bold.ttf",
+        )
+        state = MemoryState()
+        with patch.object(tm.sm, "state", state):
+            tm.start(
+                "trusted-font-recommendation",
+                params,
+                stop_at="script",
+                app_config={
+                    "llm_provider": "openai",
+                    "openai_model_name": "gpt-custom",
+                },
+                trusted_font_recommendation={
+                    "font_name": "BeVietnamPro-Bold.ttf",
+                    "provider": "openai",
+                    "model": "gpt-custom",
+                    "used": False,
+                },
+            )
+
+        usage = state.get_task("trusted-font-recommendation")["model_usage"]
+        assert usage == [
+            {
+                "stage": "font_recommendation",
+                "provider": "openai",
+                "model": "gpt-custom",
+                "used": False,
+            },
+            {
+                "stage": "script",
+                "provider": "openai",
+                "model": "gpt-custom",
+                "used": False,
+            },
+        ]
+
+        forged_state = MemoryState()
+        with patch.object(tm.sm, "state", forged_state):
+            tm.start(
+                "untrusted-font-recommendation",
+                params,
+                stop_at="script",
+                app_config={
+                    "llm_provider": "openai",
+                    "openai_model_name": "gpt-custom",
+                },
+            )
+        assert not any(
+            item["stage"] == "font_recommendation"
+            for item in forged_state.get_task("untrusted-font-recommendation")[
+                "model_usage"
+            ]
+        )
+
     def test_start_generates_youtube_metadata_for_each_cross_post(self):
         """
         自动发布到 YouTube 时只生成一次元数据，但要把同一份字段传给每个

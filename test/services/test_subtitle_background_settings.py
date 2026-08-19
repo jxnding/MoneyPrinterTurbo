@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -110,9 +112,7 @@ class TestSubtitleBackgroundSettings(unittest.TestCase):
             stroke_width=1.5,
         )
 
-        self.assertTrue(
-            video.subtitle_colors_are_indistinguishable(invisible_params)
-        )
+        self.assertTrue(video.subtitle_colors_are_indistinguishable(invisible_params))
         self.assertTrue(
             video.subtitle_colors_are_indistinguishable(different_outline_params)
         )
@@ -121,9 +121,7 @@ class TestSubtitleBackgroundSettings(unittest.TestCase):
         )
 
     def test_detects_font_without_chinese_glyphs(self):
-        fonts_dir = (
-            Path(__file__).parent.parent.parent / "resource" / "fonts"
-        )
+        fonts_dir = Path(__file__).parent.parent.parent / "resource" / "fonts"
 
         self.assertFalse(
             video.subtitle_font_supports_text(
@@ -140,6 +138,44 @@ class TestSubtitleBackgroundSettings(unittest.TestCase):
                 str(fonts_dir / "BeVietnamPro-Bold.ttf"), "Artificial intelligence"
             )
         )
+
+    def test_glyph_cache_invalidates_when_font_file_is_replaced(self):
+        class FakeMask:
+            size = (1, 1)
+
+            def __init__(self, value):
+                self.value = value
+
+            def getbbox(self):
+                return (0, 0, 1, 1)
+
+            def __bytes__(self):
+                return self.value
+
+        class FakeFont:
+            def getmask(self, character):
+                return FakeMask(b"missing" if character == "\U0010ffff" else b"present")
+
+        video._subtitle_font_supports_sample.cache_clear()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            font_path = Path(temp_dir) / "stable-name.ttf"
+            font_path.write_bytes(b"font-v1")
+            with patch.object(
+                video.ImageFont, "truetype", return_value=FakeFont()
+            ) as truetype:
+                self.assertTrue(
+                    video.subtitle_font_supports_text(str(font_path), "Hello")
+                )
+                self.assertTrue(
+                    video.subtitle_font_supports_text(str(font_path), "Hello")
+                )
+                self.assertEqual(truetype.call_count, 1)
+
+                font_path.write_bytes(b"font-v2-with-a-different-size")
+                self.assertTrue(
+                    video.subtitle_font_supports_text(str(font_path), "Hello")
+                )
+                self.assertEqual(truetype.call_count, 2)
 
     def test_wrap_text_keeps_closing_punctuation_with_text(self):
         """

@@ -10,6 +10,7 @@ from app.models.schema import VideoParams
 from app.services import state as sm
 from app.services import task as tm
 from app.services.model_provenance import (
+    normalize_font_recommendation_metadata,
     normalize_model_identity,
     resolve_effective_tts,
     resolve_effective_model,
@@ -64,6 +65,7 @@ def _run_generation(
     frozen_model_identity: dict | None = None,
     frozen_tts_identity: dict | None = None,
     frozen_tts_settings: dict | None = None,
+    trusted_font_recommendation: dict | None = None,
 ) -> dict:
     """
     在后台线程中执行现有视频流水线。
@@ -97,6 +99,7 @@ def _run_generation(
                 or getattr(params, "frozen_tts_identity", None),
                 frozen_tts_settings=frozen_tts_settings
                 or getattr(params, "frozen_tts_settings", None),
+                trusted_font_recommendation=trusted_font_recommendation,
             )
     except Exception as exc:
         # tm.start 已负责把流水线异常转换成失败状态；这里额外保护日志 sink、
@@ -138,6 +141,7 @@ def submit_generation(
     capture_logs: bool = True,
     voice_preview: dict | None = None,
     loomloom_video_request: LoomLoomConfirmedVideoRequest | None = None,
+    trusted_font_recommendation: dict | None = None,
 ) -> None:
     """
     登记并提交 WebUI 视频生成任务，调用后立即返回。
@@ -170,6 +174,9 @@ def submit_generation(
     # 已确认请求是冻结的数据对象，只在当前进程内传递。API Key 不会进入
     # VideoParams、任务状态、日志或落盘历史，也不会受后续页面 rerun 影响。
     loomloom_request_snapshot = loomloom_video_request
+    trusted_recommendation_snapshot = normalize_font_recommendation_metadata(
+        trusted_font_recommendation
+    )
     sm.state.update_task(
         task_id,
         state=const.TASK_STATE_PROCESSING,
@@ -189,6 +196,7 @@ def submit_generation(
             frozen_model_identity=normalize_model_identity(frozen_model_identity),
             frozen_tts_identity=frozen_tts_identity,
             frozen_tts_settings=frozen_tts_settings,
+            trusted_font_recommendation=trusted_recommendation_snapshot,
         )
     except Exception as exc:
         # 调度失败与流水线失败一样必须成为可查询状态，避免任务管理器永久显示

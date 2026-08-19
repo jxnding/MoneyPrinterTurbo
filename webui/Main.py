@@ -45,6 +45,7 @@ from app.models.schema import (
 from app.services import bgm as bgm_service
 from app.services import (
     cache_manager,
+    font_preview,
     llm,
     loomloom,
     video,
@@ -5311,6 +5312,31 @@ def _render_subtitle_settings(panel, params):
                 )
             ):
                 st.warning(tr("Subtitle Font Does Not Support Text"))
+
+            if params.subtitle_enabled and subtitle_preview_text and params.font_name:
+                try:
+                    preview_png = font_preview.render_preview(
+                        params.font_name,
+                        subtitle_preview_text,
+                        font_size=params.font_size,
+                        text_color=params.text_fore_color,
+                        stroke_color=params.stroke_color,
+                        stroke_width=params.stroke_width,
+                        background_color=(
+                            params.text_background_color
+                            if isinstance(params.text_background_color, str)
+                            else ""
+                        ),
+                        rounded=params.rounded_subtitle_background,
+                    )
+                    st.image(preview_png, caption=tr("Font Preview Sample"))
+                except Exception as exc:
+                    # Preview is an enhancement: a missing/corrupt font must not
+                    # prevent task submission or hide the existing glyph warning.
+                    logger.warning(
+                        f"failed to render subtitle font preview: {params.font_name}, {exc}"
+                    )
+                    st.caption(tr("Font Preview Failed"))
 
             if st.button(
                 tr("Restore Default Subtitle Settings"),

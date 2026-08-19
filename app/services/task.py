@@ -226,8 +226,14 @@ def _subtitle_fingerprint(
             "script": str(video_script or "").strip(),
             "narration": narration_fingerprint,
             "provider": str(config.app.get("subtitle_provider", "edge") or "").lower(),
+            "segment_mode": str(
+                getattr(params, "subtitle_segment_mode", "sentence") or "sentence"
+            ),
+            "segment_size": int(
+                getattr(params, "subtitle_segment_size", 4) or 4
+            ),
         },
-        version=1,
+        version=3,
     )
 
 
@@ -985,6 +991,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
 
     subtitle_path = path.join(utils.task_dir(task_id), "subtitle.srt")
     subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
+    word_timings = None
     logger.info(f"\n\n## generating subtitle, provider: {subtitle_provider}")
 
     narration_fingerprint, _ = _narration_fingerprint(params, video_script)
@@ -1031,7 +1038,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         return ""
 
     if subtitle_provider == "edge":
-        voice.create_subtitle(
+        word_timings = voice.create_subtitle(
             text=video_script, sub_maker=sub_maker, subtitle_file=subtitle_path
         )
         if not os.path.exists(subtitle_path):
@@ -1046,7 +1053,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
             return ""
 
     if subtitle_provider == "whisper":
-        subtitle.create(audio_file=audio_file, subtitle_file=subtitle_path)
+        word_timings = subtitle.create(audio_file=audio_file, subtitle_file=subtitle_path)
         logger.info("\n\n## correcting subtitle")
         subtitle.correct(subtitle_file=subtitle_path, video_script=video_script)
 
@@ -1055,13 +1062,27 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         logger.warning(f"subtitle file is invalid: {subtitle_path}")
         return ""
 
+    if not subtitle.segment_subtitle_file(
+        subtitle_path,
+        mode=getattr(params, "subtitle_segment_mode", "sentence"),
+        size=getattr(params, "subtitle_segment_size", 4),
+        word_timings=word_timings,
+    ):
+        logger.warning("subtitle density processing failed; keeping generated subtitles")
+
     try:
         task_artifacts.record_stage(
             task_id,
             "subtitles",
             subtitle_fingerprint,
             [subtitle_path],
-            metadata={"provider": subtitle_provider},
+            metadata={
+                "provider": subtitle_provider,
+                "segment_mode": str(
+                    getattr(params, "subtitle_segment_mode", "sentence")
+                ),
+                "segment_size": int(getattr(params, "subtitle_segment_size", 4)),
+            },
             parent_task_id=parent_task_id,
         )
     except ValueError as exc:

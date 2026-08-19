@@ -130,6 +130,10 @@ class VideoParams(BaseModel):
     text_fore_color: Optional[str] = "#FFFFFF"
     text_background_color: Union[bool, str] = False
     rounded_subtitle_background: bool = False
+    # API/history keep the legacy full-sentence behavior. The WebUI explicitly
+    # overrides these for new tasks so old task payloads remain reproducible.
+    subtitle_segment_mode: Literal["sentence", "auto", "words", "characters"] = "sentence"
+    subtitle_segment_size: int = Field(default=4, ge=1, le=12)
 
     font_size: int = 60
     stroke_color: Optional[str] = "#000000"
@@ -185,6 +189,8 @@ class SubtitleRequest(BaseModel):
     text_fore_color: Optional[str] = "#FFFFFF"
     text_background_color: Union[bool, str] = False
     rounded_subtitle_background: bool = False
+    subtitle_segment_mode: Literal["sentence", "auto", "words", "characters"] = "sentence"
+    subtitle_segment_size: int = Field(default=4, ge=1, le=12)
     font_size: int = 60
     stroke_color: Optional[str] = "#000000"
     stroke_width: float = 1.5

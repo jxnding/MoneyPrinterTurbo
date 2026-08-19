@@ -117,6 +117,8 @@ DEFAULT_SUBTITLE_SETTINGS = {
     "subtitle_background_enabled": False,
     "subtitle_background_color": "#000000",
     "rounded_subtitle_background": False,
+    "subtitle_segment_mode": "auto",
+    "subtitle_segment_size": 4,
 }
 LOCAL_MATERIAL_EXTENSIONS = {
     ".mp4",
@@ -431,6 +433,9 @@ def _initialize_session_state():
             max_length=elevenlabs_music_service.MAX_PROMPT_LENGTH,
         ),
         "subtitle_enabled_checkbox": _saved_ui_bool("subtitle_enabled", True),
+        "subtitle_segment_size_slider": _saved_ui_number(
+            "subtitle_segment_size", 4, 1, 12, int
+        ),
         "stroke_color_picker": _saved_ui_color("stroke_color", "#000000"),
         "stroke_width_slider": _saved_ui_number(
             "stroke_width", 1.5, 0.0, 10.0
@@ -1495,6 +1500,13 @@ def _apply_pending_task_restore():
     st.session_state["rounded_subtitle_background_checkbox"] = bool(
         params.get("rounded_subtitle_background", False) and background_enabled
     )
+    _set_stable_widget_value(
+        "subtitle_segment_mode_select",
+        params.get("subtitle_segment_mode") or "sentence",
+    )
+    st.session_state["subtitle_segment_size_slider"] = min(
+        12, max(1, int(params.get("subtitle_segment_size", 4)))
+    )
 
     st.session_state.pop("local_video_materials_uploader", None)
     # 历史任务只保存素材路径，不能保证这些文件在当前环境仍然存在。
@@ -2214,6 +2226,12 @@ def reset_subtitle_settings():
     st.session_state["rounded_subtitle_background_checkbox"] = defaults[
         "rounded_subtitle_background"
     ]
+    _set_stable_widget_value(
+        "subtitle_segment_mode_select", defaults["subtitle_segment_mode"]
+    )
+    st.session_state["subtitle_segment_size_slider"] = defaults[
+        "subtitle_segment_size"
+    ]
 
     # 同步会持久化的 UI 选项，确保恢复后刷新页面仍保持默认设置。
     for key in (
@@ -2228,6 +2246,8 @@ def reset_subtitle_settings():
         "subtitle_background_enabled",
         "subtitle_background_color",
         "rounded_subtitle_background",
+        "subtitle_segment_mode",
+        "subtitle_segment_size",
     ):
         _set_runtime_config("ui", key, defaults[key])
 
@@ -5494,6 +5514,53 @@ def _render_subtitle_settings(panel, params):
                     "rounded_subtitle_background",
                     selected_rounded_subtitle_background,
                 )
+
+            segment_modes = [
+                (tr("Subtitle Full Sentence"), "sentence"),
+                (tr("Subtitle Auto Density"), "auto"),
+                (tr("Subtitle Visible Words"), "words"),
+                (tr("Subtitle Visible Characters"), "characters"),
+            ]
+            saved_segment_mode = _saved_ui_choice(
+                "subtitle_segment_mode",
+                [value for _, value in segment_modes],
+                DEFAULT_SUBTITLE_SETTINGS["subtitle_segment_mode"],
+            )
+            selected_segment_mode = stable_selectbox(
+                tr("Subtitle Density"),
+                options=[value for _, value in segment_modes],
+                default_value=saved_segment_mode,
+                key="subtitle_segment_mode_select",
+                format_func=lambda value: dict(
+                    (value, label) for label, value in segment_modes
+                )[value],
+                disabled=subtitle_settings_disabled,
+            )
+            params.subtitle_segment_mode = selected_segment_mode
+            _set_runtime_config("ui", "subtitle_segment_mode", selected_segment_mode)
+
+            saved_segment_size = _saved_ui_number(
+                "subtitle_segment_size",
+                DEFAULT_SUBTITLE_SETTINGS["subtitle_segment_size"],
+                1,
+                12,
+                int,
+            )
+            st.session_state.setdefault(
+                "subtitle_segment_size_slider", saved_segment_size
+            )
+            params.subtitle_segment_size = st.slider(
+                tr("Subtitle Segment Size"),
+                1,
+                12,
+                key="subtitle_segment_size_slider",
+                help=tr("Subtitle Segment Size Help"),
+                disabled=subtitle_settings_disabled
+                or selected_segment_mode == "sentence",
+            )
+            _set_runtime_config(
+                "ui", "subtitle_segment_size", params.subtitle_segment_size
+            )
 
             if video.subtitle_colors_are_indistinguishable(params):
                 # 同色配置仍然是合法的用户选择，因此只在字幕设置区域就近提示，

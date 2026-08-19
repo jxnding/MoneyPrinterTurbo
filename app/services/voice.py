@@ -2021,6 +2021,105 @@ def _build_subtitle_items_from_legacy_submaker(
     return sub_items
 
 
+def _provider_timing_seconds(start, end) -> tuple[float, float]:
+    """Normalize Edge/legacy timing values to seconds."""
+    if hasattr(start, "total_seconds"):
+        start = start.total_seconds()
+    if hasattr(end, "total_seconds"):
+        end = end.total_seconds()
+    # Legacy SubMaker offsets use 100-nanosecond ticks.
+    if float(start or 0) > 10000 or float(end or 0) > 10000:
+        return float(start) / 10000000, float(end) / 10000000
+    return float(start or 0), float(end or 0)
+
+
+def _expand_provider_timing(text: str, start, end) -> list[tuple[float, float, str]]:
+    """Expand one provider token into word/character timing entries."""
+    start, end = _provider_timing_seconds(start, end)
+    tokens = [match.group(0) for match in re.finditer(r"\S+", str(text or ""))]
+    if not tokens:
+        return []
+    # Providers sometimes return one token containing several CJK characters;
+    # expose those token timestamps individually so character density can use
+    # them instead of discarding the provider timing altogether.
+    if len(tokens) == 1 and not any(char.isspace() for char in text):
+        units = []
+        for char in str(text):
+            if char.isspace():
+                continue
+            if units and unicodedata.combining(char):
+                units[-1] += char
+            else:
+                units.append(char)
+        # Treat wide/full-width CJK tokens as character cues. Latin and Arabic
+        # providers commonly emit one complete word without spaces; splitting
+        # those letters would make word timing counts appear falsely complete.
+        is_wide_script = all(
+            unicodedata.east_asian_width(unit[0]) in {"W", "F"}
+            for unit in units
+            if unit
+        )
+        if len(units) > 1 and is_wide_script:
+            tokens = units
+    duration = max(0.0, end - start)
+    return [
+        (
+            start + duration * index / len(tokens),
+            start + duration * (index + 1) / len(tokens),
+            token,
+        )
+        for index, token in enumerate(tokens)
+    ]
+
+
+def get_subtitle_word_timings(sub_maker: SubMaker, text: str) -> list[list[tuple[float, float, str]]]:
+    """Return provider word/token timings grouped by script sentence.
+
+    This intentionally mirrors the existing cue aggregation matcher, but keeps
+    the fine-grained intervals for density processing. A missing or incompatible
+    provider timeline returns an empty group and lets proportional timing handle
+    that cue.
+    """
+    script_lines = utils.split_string_by_punctuations(_format_text(text))
+    groups: list[list[tuple[float, float, str]]] = []
+    current_text = ""
+    current_timings: list[tuple[float, float, str]] = []
+    script_index = 0
+
+    if hasattr(sub_maker, "cues") and sub_maker.cues:
+        entries = [
+            (
+                cue.content,
+                cue.start,
+                cue.end,
+            )
+            for cue in sub_maker.cues
+        ]
+    else:
+        entries = [
+            (sub, offset[0], offset[1])
+            for offset, sub in zip(
+                getattr(sub_maker, "offset", []), getattr(sub_maker, "subs", [])
+            )
+        ]
+
+    for cue_text, cue_start, cue_end in entries:
+        cue_text = unescape(str(cue_text or ""))
+        current_text += cue_text
+        current_timings.extend(_expand_provider_timing(cue_text, cue_start, cue_end))
+        matched_text = _match_script_line(script_lines, current_text, script_index)
+        if not matched_text:
+            continue
+        groups.append(current_timings)
+        script_index += 1
+        current_text = ""
+        current_timings = []
+
+    while len(groups) < len(script_lines):
+        groups.append([])
+    return groups
+
+
 def create_subtitle(sub_maker: SubMaker, text: str, subtitle_file: str):
     """
     优化字幕文件
@@ -2044,7 +2143,9 @@ def create_subtitle(sub_maker: SubMaker, text: str, subtitle_file: str):
             )
             return
 
-        _write_subtitle_items(sub_items, subtitle_file)
+        if not _write_subtitle_items(sub_items, subtitle_file):
+            return None
+        return get_subtitle_word_timings(sub_maker, text)
     except Exception as e:
         logger.error(f"failed, error: {str(e)}")
 

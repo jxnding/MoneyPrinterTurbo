@@ -21,6 +21,17 @@ class TestVideoAspect(unittest.TestCase):
 
 
 class TestVideoParams(unittest.TestCase):
+    def test_subtitle_density_defaults_preserve_api_compatibility(self):
+        params = VideoParams(video_subject="Coffee")
+        self.assertEqual(params.subtitle_segment_mode, "sentence")
+        self.assertEqual(params.subtitle_segment_size, 4)
+
+    def test_subtitle_density_size_is_bounded(self):
+        for value in (0, 13):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    VideoParams(video_subject="Coffee", subtitle_segment_size=value)
+
     def test_rejects_non_positive_generation_counts(self):
         for field_name in ("video_clip_duration", "video_count"):
             for value in (0, -1, None):

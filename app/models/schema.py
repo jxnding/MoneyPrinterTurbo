@@ -265,6 +265,10 @@ class TaskQueryRequest(BaseModel):
     pass
 
 
+class TaskCancelRequest(BaseModel):
+    reason: str = Field(default="", max_length=500)
+
+
 class VideoScriptRequest(VideoScriptParams, BaseModel):
     pass
 
@@ -315,6 +319,11 @@ class TaskStatusData(BaseModel):
     combined_videos: Optional[List[str]] = None
     failed_stage: Optional[str] = None
     error: Optional[str] = None
+    cancel_requested: Optional[bool] = None
+    cancel_requested_at: Optional[str] = None
+    cancel_reason: Optional[str] = None
+    cancel_stage: Optional[str] = None
+    canceled_at: Optional[str] = None
     cross_post_state: Optional[
         Literal["pending", "processing", "complete", "failed"]
     ] = None

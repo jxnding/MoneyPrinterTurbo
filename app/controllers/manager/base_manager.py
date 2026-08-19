@@ -14,6 +14,7 @@ class TaskManager:
         self.max_queued_tasks = max_queued_tasks
         self.current_tasks = 0
         self.lock = threading.Lock()
+        self._queued_task_ids: set[str] = set()
         self.queue = self.create_queue()
 
     def create_queue(self):
@@ -79,6 +80,9 @@ class TaskManager:
                 func = task_info["func"]
                 args = task_info.get("args", ())
                 kwargs = task_info.get("kwargs", {})
+                task_id = kwargs.get("task_id")
+                if task_id:
+                    self._queued_task_ids.discard(task_id)
                 # 与直接创建任务保持同一计数时机，避免刚出队的任务尚未在线程
                 # 内计数时，又有新请求绕过队列占用同一个并发名额。
                 self.current_tasks += 1
@@ -105,3 +109,39 @@ class TaskManager:
 
     def queue_size(self):
         raise NotImplementedError()
+
+    def is_task_queued(self, task_id: str) -> bool:
+        return task_id in self._queued_task_ids
+
+    def mark_task_tombstone(self, task_id: str) -> None:
+        from app.services import cancellation
+
+        cancellation.mark_queue_tombstone(task_id)
+
+    def is_task_tombstoned(self, task_id: str) -> bool:
+        from app.services import cancellation
+
+        return cancellation.is_queue_tombstoned(task_id)
+
+    def consume_task_tombstone(self, task_id: str) -> None:
+        from app.services import cancellation
+
+        cancellation.consume_queue_tombstone(task_id)
+
+    def cancel_task(self, task_id: str, reason: str = ""):
+        """Persist a cancellation request; dequeue implementations tombstone it."""
+        from app.services import cancellation
+
+        # Serialize request-vs-enqueue so a stop accepted immediately before an
+        # item is put on the queue cannot leave that item active until dequeue.
+        # The queue implementations also re-check the persisted flag, covering
+        # requests that arrive while this lock is held by add_task.
+        with self.lock:
+            status, task = cancellation.request_cancel(task_id, reason=reason)
+            if status == 202 and self.is_task_queued(task_id):
+                # Keep a queue-only tombstone independent from the task hash.
+                # Deleting the now-canceled task must not make a stale queue
+                # entry look runnable to a later worker.
+                self.mark_task_tombstone(task_id)
+                task = cancellation.finalize(task_id, stage="queue", reason=reason)
+            return status, task

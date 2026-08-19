@@ -4,6 +4,7 @@ import re
 import socket
 import threading
 import time
+import inspect
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from functools import partial
 from os import path
@@ -29,6 +30,7 @@ from app.services import (
 )
 from app.services import upload_post
 from app.services import state as sm
+from app.services import cancellation
 from app.services.model_provenance import (
     add_model_usage,
     normalize_model_identity,
@@ -93,6 +95,54 @@ def _persist_model_usage(task_id: str, usage: list[dict] | None) -> None:
     if usage is None:
         return
     sm.state.patch_task(task_id, model_usage=sanitize_model_usage(usage))
+
+
+def _checkpoint(task_id: str, stage: str) -> None:
+    cancellation.checkpoint(task_id, stage)
+
+
+def _cleanup_cancelled_artifacts(task_id: str, task: dict | None) -> None:
+    """Remove only partial render files; keep completed artifacts and run IDs."""
+    task_dir = utils.task_dir(task_id)
+    preserved = set()
+    for field in ("videos", "combined_videos", "bgm_files", "completed_artifacts", "artifacts"):
+        for item in (task or {}).get(field) or []:
+            if isinstance(item, str):
+                preserved.add(os.path.realpath(item))
+    for root, _dirs, files in os.walk(task_dir):
+        for name in files:
+            if not (
+                name.startswith(("temp-", "final-", "combined-"))
+                or name.startswith(("sonilo-bgm-", "elevenlabs-bgm-"))
+                or name == "ffmpeg-concat-list.txt"
+            ):
+                continue
+            candidate = os.path.realpath(os.path.join(root, name))
+            if candidate in preserved:
+                continue
+            try:
+                os.remove(candidate)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning(f"failed to remove canceled artifact: path={candidate}, error={exc}")
+
+
+def _mark_task_cancelled(task_id: str, stage: str = "", reason: str = "") -> dict | None:
+    task = cancellation.finalize(task_id, stage=stage, reason=reason)
+    if not task or task.get("state") != const.TASK_STATE_CANCELLED:
+        return task
+    if task.get("loomloom_run_id"):
+        sm.state.patch_task(
+            task_id,
+            cancel_warning=(
+                "LoomLoom accepted this paid run; local cancellation does not reverse "
+                "the charge or stop the remote run."
+            ),
+        )
+        task = sm.state.get_task(task_id)
+    _cleanup_cancelled_artifacts(task_id, task)
+    return task
 
 
 def _get_video_music_prompt(params: VideoParams) -> str:
@@ -294,6 +344,10 @@ def _mark_task_failed(
         error=failure["error"],
         **failure_details,
     )
+    current = sm.state.get_task(task_id)
+    if current and current.get("state") == const.TASK_STATE_CANCELLED:
+        _cleanup_cancelled_artifacts(task_id, current)
+        return current
     return failure
 
 
@@ -671,10 +725,13 @@ def get_video_materials(
     audio_duration,
     loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
 ):
+    _checkpoint(task_id, "materials")
     if params.video_source == "local":
         logger.info("\n\n## preprocess local materials")
         materials = video.preprocess_video(
-            materials=params.video_materials, clip_duration=params.video_clip_duration
+            materials=params.video_materials,
+            clip_duration=params.video_clip_duration,
+            task_id=task_id,
         )
         if not materials:
             _mark_task_failed(
@@ -683,6 +740,7 @@ def get_video_materials(
                 "no valid local video materials were found",
             )
             return None
+        _checkpoint(task_id, "materials")
         return [material_info.url for material_info in materials]
     elif params.video_source == "loomloom":
         if not isinstance(
@@ -727,11 +785,19 @@ def get_video_materials(
                 run_id=run_id,
                 listing_version_id=request.listing_version_id,
             )
-            backend.wait_for_run(run_id)
+            wait_for_run = backend.wait_for_run
+            if "task_id" in inspect.signature(wait_for_run).parameters:
+                wait_for_run(run_id, task_id=task_id)
+            else:
+                # Compatibility with existing backend test doubles/extensions
+                # that still expose the pre-cancellation one-argument method.
+                wait_for_run(run_id)
+            _checkpoint(task_id, "materials")
             return list(
                 backend.download_video_results(
                     run_id,
                     utils.task_dir(task_id),
+                    task_id=task_id,
                 )
             )
         except (loomloom.LoomLoomError, ValueError) as exc:
@@ -765,6 +831,7 @@ def get_video_materials(
             material_provider_mode=params.material_provider_mode,
             material_providers=params.material_providers,
         )
+        _checkpoint(task_id, "materials")
         if not downloaded_videos:
             _mark_task_failed(
                 task_id,
@@ -824,6 +891,7 @@ def generate_final_videos(
     final_video_paths = []
     combined_video_paths = []
     warnings = []
+    completed_bgm_paths = []
     video_music_provider = _VIDEO_MUSIC_PROVIDERS.get(params.bgm_type)
     video_music_requested = (
         video_music_provider is not None
@@ -842,6 +910,7 @@ def generate_final_videos(
     _progress = 50
     for i in range(params.video_count):
         index = i + 1
+        _checkpoint(task_id, f"combine:{index}:before")
         combined_video_path = path.join(
             utils.task_dir(task_id), f"combined-{index}.mp4"
         )
@@ -856,7 +925,15 @@ def generate_final_videos(
             max_clip_duration=params.video_clip_duration,
             threads=params.n_threads,
             clip_speed=params.video_clip_speed,
+            task_id=task_id,
         )
+        combined_video_paths.append(combined_video_path)
+        sm.state.patch_task(
+            task_id,
+            combined_videos=list(combined_video_paths),
+            completed_artifacts=list(combined_video_paths),
+        )
+        _checkpoint(task_id, f"combine:{index}:after")
 
         _progress += 50 / params.video_count / 2
         sm.state.update_task(task_id, progress=_progress)
@@ -867,6 +944,7 @@ def generate_final_videos(
         # 误用。只有音量大于 0 才生成代理并调用付费 API；0 音量统一跳过。
         bgm_file_override = "" if video_music_provider else None
         if video_music_requested:
+            _checkpoint(task_id, f"bgm:{index}:before")
             service = video_music_provider["service"]
             display_name = video_music_provider["display_name"]
             warning_code = video_music_provider["warning_code"]
@@ -882,6 +960,15 @@ def generate_final_videos(
                     prompt=_get_video_music_prompt(params),
                 )
                 bgm_file_override = generated_bgm_path
+                completed_bgm_paths.append(generated_bgm_path)
+                sm.state.patch_task(
+                    task_id,
+                    bgm_files=list(completed_bgm_paths),
+                    completed_artifacts=list(
+                        combined_video_paths + completed_bgm_paths
+                    ),
+                )
+                _checkpoint(task_id, f"bgm:{index}:after")
             except video_music_provider["error_type"] as exc:
                 # 视频、旁白和字幕都已生成时，第三方配乐临时失败不应浪费整条
                 # 任务。当前视频明确禁用 BGM，并把降级结果返回 WebUI 提醒用户。
@@ -893,6 +980,7 @@ def generate_final_videos(
                 warnings.append({"code": warning_code, "video_index": index})
 
         logger.info(f"\n\n## generating video: {index} => {final_video_path}")
+        _checkpoint(task_id, f"output:{index}:before")
         bgm_mix_succeeded = video.generate_video(
             video_path=combined_video_path,
             audio_path=audio_file,
@@ -900,7 +988,19 @@ def generate_final_videos(
             output_file=final_video_path,
             params=params,
             bgm_file_override=bgm_file_override,
+            task_id=task_id,
         )
+        final_video_paths.append(final_video_path)
+        sm.state.patch_task(
+            task_id,
+            videos=list(final_video_paths),
+            combined_videos=list(combined_video_paths),
+            bgm_files=list(completed_bgm_paths),
+            completed_artifacts=list(
+                combined_video_paths + completed_bgm_paths + final_video_paths
+            ),
+        )
+        _checkpoint(task_id, f"output:{index}:after")
         if (
             video_music_provider is not None
             and bgm_file_override
@@ -919,8 +1019,6 @@ def generate_final_videos(
         _progress += 50 / params.video_count / 2
         sm.state.update_task(task_id, progress=_progress)
 
-        final_video_paths.append(final_video_path)
-        combined_video_paths.append(combined_video_path)
 
     return final_video_paths, combined_video_paths, warnings
 
@@ -1263,6 +1361,7 @@ def _run_pipeline(
     frozen_tts_settings=None,
 ):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
+    _checkpoint(task_id, "pipeline:before")
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
     usage = []
     if app_config is None:
@@ -1346,10 +1445,12 @@ def _run_pipeline(
                 return _mark_task_failed(task_id, "preflight", str(exc))
 
     # 1. Generate script
+    _checkpoint(task_id, "script:before")
     script_kwargs = {}
     if getattr(generate_script, "__module__", None) == __name__:
         script_kwargs = {"app_config": app_config, "usage": usage}
     video_script = generate_script(task_id, params, **script_kwargs)
+    _checkpoint(task_id, "script:after")
     if not video_script or "Error: " in video_script:
         error = (
             video_script.removeprefix("Error: ").strip()
@@ -1369,10 +1470,12 @@ def _run_pipeline(
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
         )
+        _checkpoint(task_id, "script:terminal")
         return {"script": video_script}
 
     # 2. Generate terms
     video_terms = ""
+    _checkpoint(task_id, "terms:before")
     if params.video_source != "local":
         terms_kwargs = {}
         if getattr(generate_terms, "__module__", None) == __name__:
@@ -1384,6 +1487,7 @@ def _run_pipeline(
                 "terms",
                 "failed to generate video search terms",
             )
+    _checkpoint(task_id, "terms:after")
 
     save_script_data(
         task_id,
@@ -1404,11 +1508,13 @@ def _run_pipeline(
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
         )
+        _checkpoint(task_id, "terms:terminal")
         return {"script": video_script, "terms": video_terms}
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=20)
 
     # 3. Generate audio
+    _checkpoint(task_id, "audio:before")
     audio_file, audio_duration, sub_maker = generate_audio(
         task_id,
         params,
@@ -1426,6 +1532,7 @@ def _run_pipeline(
         model_identity=effective_model,
         model_usage=sanitize_model_usage(usage),
     )
+    _checkpoint(task_id, "audio:after")
     if not audio_file:
         return _mark_task_failed(
             task_id,
@@ -1444,12 +1551,15 @@ def _run_pipeline(
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
         )
+        _checkpoint(task_id, "audio:terminal")
         return {"audio_file": audio_file, "audio_duration": audio_duration}
 
     # 4. Generate subtitle
+    _checkpoint(task_id, "subtitle:before")
     subtitle_path = generate_subtitle(
         task_id, params, video_script, sub_maker, audio_file
     )
+    _checkpoint(task_id, "subtitle:after")
 
     if stop_at == "subtitle":
         sm.state.update_task(
@@ -1460,6 +1570,7 @@ def _run_pipeline(
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
         )
+        _checkpoint(task_id, "subtitle:terminal")
         return {"subtitle_path": subtitle_path}
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
@@ -1488,6 +1599,7 @@ def _run_pipeline(
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
         )
+        _checkpoint(task_id, "materials:terminal")
         return {"materials": downloaded_videos}
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=50)
@@ -1508,6 +1620,7 @@ def _run_pipeline(
             audio_duration,
         )
     )
+    _checkpoint(task_id, "video:after")
 
     if not final_video_paths:
         return _mark_task_failed(
@@ -1535,6 +1648,12 @@ def _run_pipeline(
             f"skip cross-post because no platforms are configured, task_id: {task_id}"
         )
     cross_post_state = const.CROSS_POST_STATE_PENDING if should_cross_post else None
+    persisted_render_state = sm.state.get_task(task_id) or {}
+    completed_bgm_paths = (
+        list(persisted_render_state.get("bgm_files") or [])
+        if isinstance(persisted_render_state, dict)
+        else []
+    )
 
     kwargs = {
         "videos": final_video_paths,
@@ -1545,6 +1664,10 @@ def _run_pipeline(
         "audio_duration": audio_duration,
         "subtitle_path": subtitle_path,
         "materials": downloaded_videos,
+        "bgm_files": completed_bgm_paths,
+        "completed_artifacts": list(
+            combined_video_paths + completed_bgm_paths + final_video_paths
+        ),
         "cross_post_state": cross_post_state,
         "cross_post_results": None,
         "cross_post_error": None,
@@ -1556,6 +1679,7 @@ def _run_pipeline(
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
     )
+    _checkpoint(task_id, "pipeline:terminal")
 
     if should_cross_post:
         scheduling_error = _schedule_cross_post(
@@ -1602,6 +1726,9 @@ def start(
             frozen_tts_identity=frozen_tts_identity,
             frozen_tts_settings=frozen_tts_settings,
         )
+    except cancellation.TaskCancelled as exc:
+        logger.info(f"task canceled cooperatively: task_id={task_id}, stage={exc.stage}")
+        return _mark_task_cancelled(task_id, stage=exc.stage)
     except Exception as exc:
         logger.exception(
             f"unexpected task pipeline failure, task_id: {task_id}, error: {exc}"
@@ -1611,6 +1738,12 @@ def start(
             "pipeline",
             f"{type(exc).__name__}: {exc}",
         )
+    finally:
+        try:
+            if cancellation.is_terminal(sm.state.get_task(task_id)):
+                cancellation.clear(task_id)
+        except Exception:
+            logger.debug(f"failed to clear terminal cancellation event: task_id={task_id}")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import inspect
 import os
 import random
 import threading
@@ -9,17 +10,25 @@ from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 
 import requests
 from loguru import logger
+from uuid import uuid4
 from moviepy.video.io.VideoFileClip import VideoFileClip
 
 from app.config import config
 from app.models.schema import MaterialInfo, VideoAspect, VideoConcatMode
-from app.services import material_cache, task_artifacts
+from app.services import cancellation, material_cache, task_artifacts
 from app.services import state as sm
 from app.utils import utils
 
 # Thread-safe counter for API key rotation
 _api_key_counter = 0
 _api_key_lock = threading.Lock()
+_download_locks: dict[str, threading.Lock] = {}
+_download_locks_guard = threading.RLock()
+
+
+def _download_lock_for(path: str) -> threading.Lock:
+    with _download_locks_guard:
+        return _download_locks.setdefault(path, threading.Lock())
 
 
 STOCK_PROVIDERS = ("pexels", "pixabay", "coverr")
@@ -794,7 +803,18 @@ def search_videos_coverr(
     return []
 
 
-def save_video(video_url: str, save_dir: str = "") -> str:
+def save_video(video_url: str, save_dir: str = "", task_id: str | None = None) -> str:
+    if not save_dir:
+        save_dir = utils.storage_dir("cache_videos")
+    url_without_query = video_url.split("?")[0]
+    video_path = os.path.join(save_dir, f"vid-{utils.md5(url_without_query)}.mp4")
+    with _download_lock_for(video_path):
+        return _save_video_locked(video_url, save_dir, task_id=task_id)
+
+
+def _save_video_locked(
+    video_url: str, save_dir: str = "", task_id: str | None = None
+) -> str:
     if not save_dir:
         save_dir = utils.storage_dir("cache_videos")
 
@@ -805,6 +825,7 @@ def save_video(video_url: str, save_dir: str = "") -> str:
     url_hash = utils.md5(url_without_query)
     video_id = f"vid-{url_hash}"
     video_path = f"{save_dir}/{video_id}.mp4"
+    temporary_path = f"{video_path}.{uuid4().hex}.part"
 
     # if video already exists, return the path
     if os.path.exists(video_path) and os.path.getsize(video_path) > 0:
@@ -815,17 +836,51 @@ def save_video(video_url: str, save_dir: str = "") -> str:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
     }
 
-    # if video does not exist, download it
-    with open(video_path, "wb") as f:
-        f.write(
-            requests.get(
-                video_url,
-                headers=headers,
-                proxies=config.proxy,
-                verify=_get_tls_verify(),
-                timeout=(60, 240),
-            ).content
+    # Stream to a temporary file so cancellation cannot leave a partial cache
+    # entry that looks complete to a later task.
+    response = None
+    try:
+        response = requests.get(
+            video_url,
+            headers=headers,
+            proxies=config.proxy,
+            verify=_get_tls_verify(),
+            timeout=(60, 240),
+            stream=True,
         )
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        with open(temporary_path, "wb") as f:
+            iterator = (
+                response.iter_content(chunk_size=1024 * 1024)
+                if hasattr(response, "iter_content")
+                else (response.content,)
+            )
+            for chunk in iterator:
+                if task_id:
+                    cancellation.checkpoint(task_id, "materials:download")
+                if chunk:
+                    f.write(chunk)
+            if task_id:
+                # A stop can arrive after the final network chunk but before
+                # the cache is made visible. Keep the destination atomic and
+                # leave only this request's disposable .part file to clean up.
+                cancellation.checkpoint(task_id, "materials:download:before-commit")
+            os.replace(temporary_path, video_path)
+    except cancellation.TaskCancelled:
+        try:
+            os.remove(temporary_path)
+        except FileNotFoundError:
+            pass
+        raise
+    finally:
+        if response is not None and hasattr(response, "close"):
+            response.close()
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
 
     if os.path.exists(video_path) and os.path.getsize(video_path) > 0:
         clip = None
@@ -1086,11 +1141,22 @@ def search_materials_with_strategy(
     minimum_duration: int,
     video_aspect: VideoAspect,
     max_workers: int | None = None,
+    task_id: str | None = None,
 ) -> tuple[list[MaterialInfo], list[dict[str, Any]]]:
     """Search stock providers with explicit isolation and deterministic merging."""
     mode, providers = normalize_material_provider_strategy("pexels", mode, providers)
     terms = [str(term).strip() for term in search_terms if str(term).strip()]
     records: list[dict[str, Any]] = []
+
+    def checkpoint(stage: str) -> None:
+        if task_id:
+            cancellation.checkpoint(task_id, stage)
+
+    def search_one(provider: str, term: str) -> ProviderSearchResult:
+        checkpoint(f"materials:search:{provider}:before")
+        result = _provider_search(provider, term, minimum_duration, video_aspect)
+        checkpoint(f"materials:search:{provider}:after")
+        return result
 
     def add_record(result: ProviderSearchResult) -> None:
         record: dict[str, Any] = {
@@ -1119,29 +1185,38 @@ def search_materials_with_strategy(
                 int(max_workers or config.app.get("material_provider_concurrency", 3)),
             ),
         )
-        with ThreadPoolExecutor(
+        executor = ThreadPoolExecutor(
             max_workers=worker_count, thread_name_prefix="mpt-material"
-        ) as executor:
+        )
+        futures = {}
+        try:
             futures = {
-                executor.submit(
-                    _provider_search,
-                    provider,
-                    term,
-                    minimum_duration,
-                    video_aspect,
-                ): (provider_index, term_index)
+                executor.submit(search_one, provider, term): (
+                    provider_index,
+                    term_index,
+                )
                 for provider_index, provider in enumerate(providers)
                 for term_index, term in enumerate(terms)
             }
             for future in as_completed(futures):
+                checkpoint("materials:search:fan_out")
                 results[futures[future]] = future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            # Requests already in flight are allowed to finish or time out, but the
+            # pipeline does not wait for unrelated queued fan-out work after Stop.
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
         # A failed term is recorded independently. Other terms for the same
         # provider remain valid and are merged below; this is important for
         # fan-out where one transient request must not erase successful calls.
     else:
         for provider_index, provider in enumerate(providers):
             for term_index, term in enumerate(terms):
-                result = _provider_search(provider, term, minimum_duration, video_aspect)
+                result = search_one(provider, term)
                 results[(provider_index, term_index)] = result
             if mode == "locked":
                 break
@@ -1298,6 +1373,32 @@ def download_videos(
     seen_urls: set[str] = set()
     total_duration = 0.0
 
+    def save_for_task(item: MaterialInfo) -> str:
+        signature_target = getattr(save_video, "side_effect", None) or save_video
+        try:
+            parameters = inspect.signature(signature_target).parameters.values()
+            accepts_task_id = any(
+                parameter.name == "task_id"
+                or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+        except (TypeError, ValueError):
+            accepts_task_id = True
+        if not accepts_task_id:
+            return save_video(item.url, save_dir=material_directory)
+        try:
+            return save_video(
+                item.url,
+                save_dir=material_directory,
+                task_id=task_id,
+            )
+        except TypeError as exc:
+            # Compatibility with extensions/tests using the former two-argument
+            # save_video contract.
+            if "task_id" not in str(exc):
+                raise
+            return save_video(item.url, save_dir=material_directory)
+
     def download_items(items: Sequence[MaterialInfo]) -> None:
         nonlocal total_duration
         ordered_items = list(items)
@@ -1329,7 +1430,10 @@ def download_videos(
         if concat_mode_value == VideoConcatMode.random.value and not match_script_order:
             random.shuffle(ordered_items)
         for item in ordered_items:
-            if (audio_duration > 0 and total_duration >= audio_duration) or item.url in seen_urls:
+            cancellation.checkpoint(task_id, "materials:download")
+            if audio_duration > 0 and total_duration >= audio_duration:
+                break
+            if item.url in seen_urls:
                 continue
             seen_urls.add(item.url)
             try:
@@ -1343,11 +1447,23 @@ def download_videos(
                     f"downloading {item.provider} video: "
                     f"asset_id={source_info.get('asset_id') or 'unknown'}"
                 )
-                saved_video_path = save_video(item.url, save_dir=material_directory)
+                saved_video_path = save_for_task(item)
                 if not saved_video_path:
                     continue
+                logger.info(f"video saved: {saved_video_path}")
                 video_paths.append(saved_video_path)
-                material_sources.append(_material_source_record(item, saved_video_path))
+                try:
+                    material_sources.append(
+                        _material_source_record(item, saved_video_path)
+                    )
+                except Exception as source_error:
+                    # A source-record problem must not discard a completed download.
+                    logger.warning(
+                        "failed to prepare material source record: "
+                        f"provider={item.provider}, "
+                        f"error={type(source_error).__name__}, "
+                        f"detail={source_error}"
+                    )
                 total_duration += min(max_clip_duration, item.duration)
                 stats = provider_download_stats.setdefault(provider_name, {})
                 stats["downloaded_count"] = (
@@ -1356,6 +1472,8 @@ def download_videos(
                 stats["downloaded_duration"] = float(
                     stats.get("downloaded_duration", 0.0) or 0.0
                 ) + min(max_clip_duration, item.duration)
+            except cancellation.TaskCancelled:
+                raise
             except Exception as exc:
                 source_info = (
                     item.source_info if isinstance(item.source_info, dict) else {}
@@ -1384,6 +1502,7 @@ def download_videos(
                 providers=[provider],
                 minimum_duration=max_clip_duration,
                 video_aspect=video_aspect,
+                task_id=task_id,
             )
             provider_results.extend(records)
             download_items(items)
@@ -1424,6 +1543,7 @@ def download_videos(
             providers=providers,
             minimum_duration=max_clip_duration,
             video_aspect=video_aspect,
+            task_id=task_id,
         )
         download_items(items)
 
@@ -1469,6 +1589,7 @@ def _download_videos_by_script_order(
     found_duration = 0.0
 
     for search_term in search_terms:
+        cancellation.checkpoint(task_id, "materials:search")
         video_items = search_videos(
             search_term=search_term,
             minimum_duration=max_clip_duration,
@@ -1512,9 +1633,19 @@ def _download_videos_by_script_order(
                     f"downloading ordered {item.provider} video for {search_term!r}: "
                     f"asset_id={source_info.get('asset_id') or 'unknown'}"
                 )
-                saved_video_path = save_video(
-                    video_url=item.url, save_dir=material_directory
-                )
+                cancellation.checkpoint(task_id, "materials:download")
+                try:
+                    saved_video_path = save_video(
+                        video_url=item.url,
+                        save_dir=material_directory,
+                        task_id=task_id,
+                    )
+                except TypeError as exc:
+                    if "task_id" not in str(exc):
+                        raise
+                    saved_video_path = save_video(
+                        video_url=item.url, save_dir=material_directory
+                    )
                 if saved_video_path:
                     logger.info(f"video saved: {saved_video_path}")
                     video_paths.append(saved_video_path)
@@ -1535,6 +1666,8 @@ def _download_videos_by_script_order(
                             f"total duration of downloaded videos: {total_duration} seconds, skip downloading more"
                         )
                         break
+            except cancellation.TaskCancelled:
+                raise
             except Exception as e:
                 logger.error(
                     "failed to download ordered material video: "

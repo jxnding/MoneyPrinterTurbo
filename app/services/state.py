@@ -2,9 +2,24 @@ import ast
 import copy
 import threading
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 
 from app.config import config
 from app.models import const
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _late_worker_fields(fields: dict) -> dict:
+    """Keep useful artifacts/diagnostics without reopening cancellation state."""
+    return {
+        key: value
+        for key, value in fields.items()
+        if key not in {"state", "progress", "canceled_at"}
+        and not key.startswith("cancel_")
+    }
 
 
 _PATCH_EXISTING_TASK_SCRIPT = """
@@ -13,9 +28,104 @@ if redis.call("EXISTS", KEYS[1]) == 0 then
 end
 
 for index = 1, #ARGV, 2 do
+    if ARGV[index] == "state" then
+        local requested_state = ARGV[index + 1]
+        local current = redis.call("HGET", KEYS[1], "state")
+        local cancel_requested = redis.call("HGET", KEYS[1], "cancel_requested")
+        if current == "-2" and requested_state ~= "-2" then
+            for inner = 1, #ARGV, 2 do
+                local field = ARGV[inner]
+                if field ~= "state" and field ~= "progress" and string.sub(field, 1, 7) ~= "cancel_" and field ~= "canceled_at" then
+                    redis.call("HSET", KEYS[1], field, ARGV[inner + 1])
+                end
+            end
+            return 0
+        end
+        if cancel_requested == "True" and (requested_state == "1" or requested_state == "-1") then
+            for inner = 1, #ARGV, 2 do
+                if ARGV[inner] ~= "state" and ARGV[inner] ~= "progress" and string.sub(ARGV[inner], 1, 7) ~= "cancel_" and ARGV[inner] ~= "canceled_at" then
+                    redis.call("HSET", KEYS[1], ARGV[inner], ARGV[inner + 1])
+                end
+            end
+            local canceled_at = redis.call("HGET", KEYS[1], "cancel_requested_at") or ""
+            redis.call("HSET", KEYS[1], "state", "-2", "cancel_stage", "terminal", "canceled_at", canceled_at)
+            return 2
+        end
+    end
+end
+
+for index = 1, #ARGV, 2 do
     redis.call("HSET", KEYS[1], ARGV[index], ARGV[index + 1])
 end
 
+return 1
+"""
+
+_CAS_TASK_STATE_SCRIPT = """
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return 0
+end
+local current = redis.call("HGET", KEYS[1], "state")
+if current ~= ARGV[1] then
+    return 0
+end
+if redis.call("HGET", KEYS[1], "cancel_requested") == "True" and (ARGV[2] == "1" or ARGV[2] == "-1") then
+    local index = 3
+    while index <= #ARGV do
+        if ARGV[index] ~= "progress" and string.sub(ARGV[index], 1, 7) ~= "cancel_" and ARGV[index] ~= "canceled_at" then
+            redis.call("HSET", KEYS[1], ARGV[index], ARGV[index + 1])
+        end
+        index = index + 2
+    end
+    local canceled_at = redis.call("HGET", KEYS[1], "cancel_requested_at") or ""
+    redis.call("HSET", KEYS[1], "state", "-2", "cancel_stage", "terminal", "canceled_at", canceled_at)
+    return 2
+end
+redis.call("HSET", KEYS[1], "state", ARGV[2])
+local index = 3
+while index <= #ARGV do
+    redis.call("HSET", KEYS[1], ARGV[index], ARGV[index + 1])
+    index = index + 2
+end
+return 1
+"""
+
+_REQUEST_CANCEL_SCRIPT = """
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return 0
+end
+local current = redis.call("HGET", KEYS[1], "state")
+if current == ARGV[1] or current == ARGV[2] or current == ARGV[3] then
+    return 2
+end
+if redis.call("HGET", KEYS[1], "cancel_requested") == "True" then
+    return 1
+end
+redis.call("HSET", KEYS[1],
+    "cancel_requested", "True",
+    "cancel_requested_at", ARGV[4],
+    "cancel_reason", ARGV[5])
+return 1
+"""
+
+_CANCEL_TASK_SCRIPT = """
+if redis.call("EXISTS", KEYS[1]) == 0 then
+    return 0
+end
+local current = redis.call("HGET", KEYS[1], "state")
+if current == ARGV[1] then
+    return 2
+end
+if current == ARGV[2] or current == ARGV[3] then
+    return 0
+end
+redis.call("HSET", KEYS[1],
+    "state", ARGV[4],
+    "cancel_requested", "True",
+    "cancel_requested_at", ARGV[5],
+    "cancel_reason", ARGV[6],
+    "cancel_stage", ARGV[7],
+    "canceled_at", ARGV[5])
 return 1
 """
 
@@ -38,6 +148,26 @@ class BaseState(ABC):
     def patch_task(self, task_id: str, **kwargs) -> bool:
         """只更新已有任务的指定字段；任务不存在时返回 False。"""
         pass
+
+    def compare_and_set_task(
+        self, task_id: str, expected_state: int, state: int, **kwargs
+    ) -> bool:
+        """Atomically transition a task when it still has ``expected_state``."""
+        raise NotImplementedError()
+
+    def request_cancel(self, task_id: str, requested_at: str, reason: str = "") -> int:
+        """Return 0 missing, 1 active request recorded, 2 already terminal."""
+        raise NotImplementedError()
+
+    def cancel_task(
+        self,
+        task_id: str,
+        canceled_at: str,
+        reason: str = "",
+        stage: str = "",
+    ) -> int:
+        """Return 0 missing/raced, 1 transitioned, 2 already terminal."""
+        raise NotImplementedError()
 
 
 # Memory state management
@@ -66,19 +196,53 @@ class MemoryState(BaseState):
             progress = 100
 
         with self._lock:
-            previous = self._tasks.get(task_id, {})
+            existing = self._tasks.get(task_id)
+            if (
+                existing is not None
+                and existing.get("cancel_requested")
+                and state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED}
+            ):
+                existing.update(copy.deepcopy(_late_worker_fields(kwargs)))
+                existing.update(
+                    state=const.TASK_STATE_CANCELLED,
+                    cancel_stage=existing.get("cancel_stage") or "terminal",
+                    canceled_at=existing.get("canceled_at") or _utc_now(),
+                )
+                return False
+            if (
+                existing is not None
+                and existing.get("state") == const.TASK_STATE_CANCELLED
+                and state != const.TASK_STATE_CANCELLED
+            ):
+                # A late worker must never turn a canceled task into complete or
+                # failed. It may still patch diagnostic/artifact fields explicitly.
+                existing.update(copy.deepcopy(_late_worker_fields(kwargs)))
+                return
             preserved = {
-                key: previous[key]
+                key: existing[key]
                 for key in ("model_identity", "model_usage")
-                if key in previous and key not in kwargs
+                if existing is not None and key in existing and key not in kwargs
             }
-            self._tasks[task_id] = {
+            replacement = {
                 "task_id": task_id,
                 "state": state,
                 "progress": progress,
                 **preserved,
                 **kwargs,
             }
+            # A cancellation request may race the next progress update. Keep its
+            # persisted observation fields when replacing a legacy task snapshot.
+            if existing is not None:
+                for field in (
+                    "cancel_requested",
+                    "cancel_requested_at",
+                    "cancel_reason",
+                    "cancel_stage",
+                    "canceled_at",
+                ):
+                    if field in existing and field not in replacement:
+                        replacement[field] = copy.deepcopy(existing[field])
+            self._tasks[task_id] = replacement
 
     def get_task(self, task_id: str):
         with self._lock:
@@ -93,8 +257,89 @@ class MemoryState(BaseState):
             task = self._tasks.get(task_id)
             if task is None:
                 return False
+            if (
+                task.get("cancel_requested")
+                and kwargs.get("state") in {
+                    const.TASK_STATE_COMPLETE,
+                    const.TASK_STATE_FAILED,
+                }
+            ):
+                task.update(copy.deepcopy(_late_worker_fields(kwargs)))
+                task.update(
+                    state=const.TASK_STATE_CANCELLED,
+                    cancel_stage=task.get("cancel_stage") or "terminal",
+                    canceled_at=task.get("canceled_at") or _utc_now(),
+                )
+                return False
+            if (
+                task.get("state") == const.TASK_STATE_CANCELLED
+                and kwargs.get("state") not in (None, const.TASK_STATE_CANCELLED)
+            ):
+                kwargs = _late_worker_fields(kwargs)
             task.update(copy.deepcopy(kwargs))
             return True
+
+    def compare_and_set_task(self, task_id, expected_state, state, **kwargs):
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.get("state") != expected_state:
+                return False
+            if (
+                task.get("cancel_requested")
+                and state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED}
+            ):
+                task.update(copy.deepcopy(_late_worker_fields(kwargs)))
+                task.update(
+                    state=const.TASK_STATE_CANCELLED,
+                    cancel_stage=task.get("cancel_stage") or "terminal",
+                    canceled_at=task.get("canceled_at") or _utc_now(),
+                )
+                return False
+            task.update(copy.deepcopy(kwargs))
+            task["state"] = state
+            return True
+
+    def request_cancel(self, task_id, requested_at, reason=""):
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return 0
+            if task.get("state") in {
+                const.TASK_STATE_COMPLETE,
+                const.TASK_STATE_FAILED,
+                const.TASK_STATE_CANCELLED,
+            }:
+                return 2
+            if task.get("cancel_requested"):
+                return 1
+            task.update(
+                cancel_requested=True,
+                cancel_requested_at=requested_at,
+                cancel_reason=reason,
+            )
+            return 1
+
+    def cancel_task(self, task_id, canceled_at, reason="", stage=""):
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return 0
+            if task.get("state") == const.TASK_STATE_CANCELLED:
+                return 2
+            if task.get("state") in {
+                const.TASK_STATE_COMPLETE,
+                const.TASK_STATE_FAILED,
+            }:
+                return 0
+            task.update(
+                state=const.TASK_STATE_CANCELLED,
+                cancel_requested=True,
+                cancel_requested_at=task.get("cancel_requested_at") or canceled_at,
+                cancel_reason=reason or task.get("cancel_reason", ""),
+                cancel_stage=stage,
+                canceled_at=canceled_at,
+            )
+            return 1
 
     def delete_task(self, task_id: str):
         with self._lock:
@@ -175,8 +420,52 @@ class RedisState(BaseState):
             **kwargs,
         }
 
+        arguments = []
         for field, value in fields.items():
-            self._redis.hset(task_id, field, str(value))
+            arguments.extend((field, str(value)))
+        self._redis.eval(
+            """
+            if redis.call("EXISTS", KEYS[1]) == 0 then
+                for index = 1, #ARGV, 2 do
+                    redis.call("HSET", KEYS[1], ARGV[index], ARGV[index + 1])
+                end
+                return 1
+            end
+            local current = redis.call("HGET", KEYS[1], "state")
+            local requested_state = nil
+            for index = 1, #ARGV, 2 do
+                if ARGV[index] == "state" then
+                    requested_state = ARGV[index + 1]
+                end
+            end
+            if current == "-2" and requested_state ~= "-2" then
+                for index = 1, #ARGV, 2 do
+                    local field = ARGV[index]
+                    if field ~= "state" and field ~= "progress" and string.sub(field, 1, 7) ~= "cancel_" and field ~= "canceled_at" then
+                        redis.call("HSET", KEYS[1], field, ARGV[index + 1])
+                    end
+                end
+                return 0
+            end
+            if redis.call("HGET", KEYS[1], "cancel_requested") == "True" and (requested_state == "1" or requested_state == "-1") then
+                for index = 1, #ARGV, 2 do
+                    if ARGV[index] ~= "state" and ARGV[index] ~= "progress" and string.sub(ARGV[index], 1, 7) ~= "cancel_" and ARGV[index] ~= "canceled_at" then
+                        redis.call("HSET", KEYS[1], ARGV[index], ARGV[index + 1])
+                    end
+                end
+                local canceled_at = redis.call("HGET", KEYS[1], "cancel_requested_at") or ""
+                redis.call("HSET", KEYS[1], "state", "-2", "cancel_stage", "terminal", "canceled_at", canceled_at)
+                return 2
+            end
+            for index = 1, #ARGV, 2 do
+                redis.call("HSET", KEYS[1], ARGV[index], ARGV[index + 1])
+            end
+            return 1
+            """,
+            1,
+            task_id,
+            *arguments,
+        )
 
     def get_task(self, task_id: str):
         task_data = self._redis.hgetall(task_id)
@@ -207,6 +496,42 @@ class RedisState(BaseState):
             *arguments,
         )
         return bool(updated)
+
+    def compare_and_set_task(self, task_id, expected_state, state, **kwargs):
+        arguments = [str(expected_state), str(state)]
+        for field, value in kwargs.items():
+            arguments.extend((field, str(value)))
+        return int(self._redis.eval(_CAS_TASK_STATE_SCRIPT, 1, task_id, *arguments)) == 1
+
+    def request_cancel(self, task_id, requested_at, reason=""):
+        return int(
+            self._redis.eval(
+                _REQUEST_CANCEL_SCRIPT,
+                1,
+                task_id,
+                str(const.TASK_STATE_COMPLETE),
+                str(const.TASK_STATE_FAILED),
+                str(const.TASK_STATE_CANCELLED),
+                requested_at,
+                reason,
+            )
+        )
+
+    def cancel_task(self, task_id, canceled_at, reason="", stage=""):
+        return int(
+            self._redis.eval(
+                _CANCEL_TASK_SCRIPT,
+                1,
+                task_id,
+                str(const.TASK_STATE_CANCELLED),
+                str(const.TASK_STATE_COMPLETE),
+                str(const.TASK_STATE_FAILED),
+                str(const.TASK_STATE_CANCELLED),
+                canceled_at,
+                reason,
+                stage,
+            )
+        )
 
     def delete_task(self, task_id: str):
         self._redis.delete(task_id)

@@ -205,3 +205,8 @@ def submit_generation(
             f"failed to submit WebUI generation task, task_id={task_id}, error={exc}"
         )
         raise
+
+
+def cancel_generation(task_id: str, reason: str = "Stopped from WebUI"):
+    """Request cancellation through the same persisted manager path as the API."""
+    return _task_manager.cancel_task(task_id, reason=reason)

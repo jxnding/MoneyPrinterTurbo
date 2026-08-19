@@ -8,6 +8,7 @@ from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.controllers.manager.redis_manager import RedisTaskManager
 from app.models import const
 from app.models.schema import VideoParams
+from app.services import state as sm
 from app.services import task as task_service
 from app.services.state import MemoryState
 
@@ -445,6 +446,71 @@ class TestRedisTaskManager(unittest.TestCase):
         self.assertIsNone(result)
         state.patch_task.assert_called_once()
         state.update_task.assert_not_called()
+
+    def test_dequeue_skips_redis_tombstone_after_task_hash_is_deleted(self):
+        """A cross-worker tombstone survives deletion of the task hash."""
+        payload = {
+            "func": "start",
+            "args": [],
+            "kwargs": {"task_id": "redis-queued-delete"},
+        }
+        self.redis_client.sismember.return_value = 1
+        self.redis_client.lpop.side_effect = [json.dumps(payload), None]
+
+        self.assertIsNone(self.manager.dequeue())
+        self.assertEqual(self.redis_client.lpop.call_count, 2)
+        self.redis_client.srem.assert_called_once_with(
+            "task_queue:tombstones", "redis-queued-delete"
+        )
+
+    def test_second_manager_uses_shared_redis_queue_for_immediate_stop(self):
+        """A stop from another worker must inspect Redis, not its local queue set."""
+        state = sm.MemoryState()
+        state.update_task(
+            "shared-queued",
+            state=const.TASK_STATE_PROCESSING,
+            progress=10,
+        )
+        payload = {
+            "func": "start",
+            "args": [],
+            "kwargs": {"task_id": "shared-queued"},
+        }
+        self.redis_client.lrange.return_value = [json.dumps(payload)]
+        second_manager = RedisTaskManager(
+            max_concurrent_tasks=1,
+            redis_url="redis://localhost:6379/0",
+            max_queued_tasks=3,
+        )
+
+        with patch.object(sm, "state", state):
+            status, task = second_manager.cancel_task("shared-queued", "stop")
+
+        self.assertEqual(status, 202)
+        self.assertEqual(task["state"], const.TASK_STATE_CANCELLED)
+        self.assertEqual(state.get_task("shared-queued")["cancel_stage"], "queue")
+        self.assertEqual(self.redis_client.lrange.call_args.args, ("task_queue", 0, -1))
+        self.redis_client.sadd.assert_called_once_with(
+            "task_queue:tombstones", "shared-queued"
+        )
+
+    def test_stale_local_queue_set_cannot_finalize_a_running_task(self):
+        """A stale local observation must not turn a dequeued task into queue-canceled."""
+        state = sm.MemoryState()
+        state.update_task(
+            "already-running",
+            state=const.TASK_STATE_PROCESSING,
+            progress=10,
+        )
+        self.manager._queued_task_ids.add("already-running")
+        self.redis_client.lrange.return_value = []
+
+        with patch.object(sm, "state", state):
+            status, task = self.manager.cancel_task("already-running", "stop")
+
+        self.assertEqual(status, 202)
+        self.assertEqual(task["state"], const.TASK_STATE_PROCESSING)
+        self.assertTrue(task["cancel_requested"])
 
 
 if __name__ == "__main__":

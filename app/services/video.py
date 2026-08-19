@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import math
 from contextlib import ExitStack, redirect_stdout
 from functools import lru_cache
 from typing import List
@@ -23,6 +24,7 @@ from moviepy import (
     TextClip,
     VideoFileClip,
     afx,
+    vfx,
 )
 from moviepy.video.tools.subtitles import SubtitlesClip
 from PIL import Image, ImageDraw, ImageFont
@@ -38,6 +40,7 @@ from app.models.schema import (
 )
 from app.services import bgm as bgm_service
 from app.services import cancellation
+from app.services import subtitle as subtitle_service
 from app.services.utils import video_effects
 from app.utils import file_security, utils
 
@@ -1098,6 +1101,146 @@ def subtitle_font_supports_text(
     )
 
 
+def _subtitle_animation_canvas(clip, padding: float = 0.24):
+    """Wrap a caption in transparent headroom before scaling or fading it."""
+    width = max(1, int(math.ceil(clip.w * (1 + padding * 2))))
+    height = max(1, int(math.ceil(clip.h * (1 + padding * 2))))
+    # A nested CompositeVideoClip receives time relative to its own start.  The
+    # source clip may already carry the absolute/cue-relative start used by the
+    # outer composition, so reset only the child copy to zero while preserving
+    # that start on the transparent canvas itself.
+    start = getattr(clip, "start", 0) or 0
+    child = clip.with_start(0).with_duration(clip.duration)
+    canvas = CompositeVideoClip(
+        [child.with_position(("center", "center"))], size=(width, height)
+    ).with_start(start).with_duration(clip.duration)
+    canvas._subtitle_anchor_height = clip.h
+    canvas._subtitle_animation_padding = (height - clip.h) / 2
+    return canvas
+
+
+def _subtitle_caption_pop(clip):
+    """Apply a short scale/fade entrance without cropping rounded backgrounds."""
+    canvas = _subtitle_animation_canvas(clip)
+    pop_duration = min(0.18, max(0.04, float(clip.duration) * 0.35))
+    def scale(current_time):
+        return 0.9 + 0.1 * min(
+            1.0, max(0.0, current_time) / pop_duration
+        )
+    animated = canvas.with_effects([vfx.Resize(scale), vfx.FadeIn(pop_duration)])
+    animated._subtitle_anchor_height = getattr(canvas, "_subtitle_anchor_height", clip.h)
+    animated._subtitle_animation_padding = getattr(
+        canvas, "_subtitle_animation_padding", 0
+    )
+    return animated
+
+
+def _subtitle_word_pop_timeline(
+    start_time: float, end_time: float, unit_count: int, max_units: int
+) -> list[tuple[int, int, float, float, float, float]]:
+    """Return group/child absolute and cue-relative intervals for word pop."""
+    unit_count = max(0, int(unit_count))
+    max_units = max(1, min(12, int(max_units)))
+    duration = max(0.0, float(end_time) - float(start_time))
+    if not unit_count or not duration:
+        return []
+    groups = (unit_count + max_units - 1) // max_units
+    timeline = []
+    for group_index in range(groups):
+        group_first = group_index * max_units
+        group_size = min(max_units, unit_count - group_first)
+        group_start = duration * group_index / groups
+        group_end = duration * (group_index + 1) / groups
+        for unit_index in range(group_size):
+            relative_start = group_start + (group_end - group_start) * unit_index / group_size
+            relative_end = group_start + (group_end - group_start) * (unit_index + 1) / group_size
+            timeline.append(
+                (
+                    group_index,
+                    unit_index,
+                    float(start_time) + relative_start,
+                    float(start_time) + relative_end,
+                    relative_start,
+                    relative_end,
+                )
+            )
+    return timeline
+
+
+def _subtitle_first_strong_is_rtl(text: str) -> bool:
+    """Return the paragraph direction implied by the first strong character."""
+    for char in str(text or ""):
+        direction = unicodedata.bidirectional(char)
+        if direction in {"R", "AL"}:
+            return True
+        if direction == "L":
+            return False
+    return False
+
+
+def _subtitle_word_pop_spans(phrase: str, mode: str) -> list[tuple[int, int, str]]:
+    """Return animation units while preserving shaping for joining RTL scripts."""
+    phrase = str(phrase or "")
+    mode = str(mode or "sentence").lower()
+    if mode in {"sentence", "auto"}:
+        mode = "words" if any(char.isspace() for char in phrase) else "characters"
+    spans = subtitle_service._visible_unit_spans(phrase, mode)
+    if mode == "characters" and any(
+        unicodedata.bidirectional(char) == "AL" for char in phrase
+    ):
+        # Rendering each Arabic/Persian letter as an independent TextClip loses
+        # contextual joining. Whole words retain shaping while still allowing
+        # bounded word-pop reveals for this fallback case.
+        spans = subtitle_service._visible_unit_spans(phrase, "words")
+    return spans
+
+
+def _subtitle_word_pop_x_positions(
+    widths: list[int], spacing: int, box_width: int, rtl: bool = False
+) -> list[int]:
+    """Place logical units in visual order without changing reveal order."""
+    total_width = sum(widths) + spacing * max(0, len(widths) - 1)
+    x = (box_width - total_width) / 2
+    positions = [0] * len(widths)
+    visual_order = range(len(widths) - 1, -1, -1) if rtl else range(len(widths))
+    for index in visual_order:
+        positions[index] = int(round(x))
+        x += widths[index] + spacing
+    return positions
+
+
+def _subtitle_word_pop_safe_geometry(
+    widths: list[int],
+    heights: list[int],
+    spacing: int,
+    horizontal_padding: int,
+    vertical_padding: int,
+    pop_padding: float = 0.24,
+) -> tuple[int, int, int, int, int, int]:
+    """Return visible-box and animation-safe stage geometry for one group."""
+    if not widths or not heights:
+        return 0, 0, 0, 0, 0, 0
+    total_width = sum(widths) + spacing * max(0, len(widths) - 1)
+    base_width = max(1, int(math.ceil(total_width + 2 * horizontal_padding)))
+    base_height = max(1, max(heights) + int(vertical_padding))
+    pop_padding_x = max(
+        (math.ceil(width * (1 + pop_padding * 2)) - width) / 2 for width in widths
+    )
+    pop_padding_y = max(
+        (math.ceil(height * (1 + pop_padding * 2)) - height) / 2 for height in heights
+    )
+    stage_padding_x = max(0, int(math.ceil(pop_padding_x)))
+    stage_padding_y = max(0, int(math.ceil(pop_padding_y)))
+    return (
+        base_width,
+        base_height,
+        base_width + 2 * stage_padding_x,
+        base_height + 2 * stage_padding_y,
+        stage_padding_x,
+        stage_padding_y,
+    )
+
+
 def generate_video(
     video_path: str,
     audio_path: str,
@@ -1147,10 +1290,200 @@ def generate_video(
             return "#000000" if params.text_background_color else None
         return params.text_background_color
 
-    def create_text_clip(subtitle_item):
+    def _subtitle_units(phrase, mode):
+        return _subtitle_word_pop_spans(phrase, mode)
+
+    def _position_subtitle_clip(_clip):
+        # The visible caption remains anchored where the static caption would be;
+        # transparent animation padding is excluded from the anchor calculation.
+        anchor_height = getattr(_clip, "_subtitle_anchor_height", _clip.h)
+        animation_padding = getattr(_clip, "_subtitle_animation_padding", 0)
+        placement_height = anchor_height + animation_padding * 2
+        if params.subtitle_position == "bottom":
+            y = video_height * 0.95 - anchor_height - animation_padding
+            return _clip.with_position(("center", y))
+        if params.subtitle_position == "top":
+            y = video_height * 0.05 - animation_padding
+            return _clip.with_position(("center", y))
+        if params.subtitle_position == "custom":
+            margin = 10
+            max_y = video_height - placement_height - margin
+            min_y = margin
+            custom_y = (video_height - placement_height) * (params.custom_position / 100)
+            custom_y = max(min_y, min(custom_y, max_y))
+            return _clip.with_position(("center", custom_y))
+        return _clip.with_position(("center", "center"))
+
+    def _create_word_pop_clip(phrase, start_time, duration):
+        spans = _subtitle_units(
+            phrase, getattr(params, "subtitle_segment_mode", "sentence")
+        )
+        if not spans:
+            return None
+        max_units = min(
+            12, max(1, int(getattr(params, "subtitle_segment_size", 4)))
+        )
+        timeline = _subtitle_word_pop_timeline(
+            start_time, start_time + duration, len(spans), max_units
+        )
+        if not timeline:
+            return None
+
         params.font_size = int(params.font_size)
         params.stroke_width = int(params.stroke_width)
-        phrase = subtitle_item[1]
+        text_clip_margin_y = max(
+            int(params.font_size * 0.3), int(params.stroke_width * 2)
+        )
+        units = [phrase[start:end] for start, end, _ in spans]
+        unit_clips = [
+            TextClip(
+                text=unit,
+                font=font_path,
+                font_size=params.font_size,
+                color=params.text_fore_color,
+                bg_color=None,
+                stroke_color=params.stroke_color,
+                stroke_width=params.stroke_width,
+                margin=(0, text_clip_margin_y),
+            )
+            for unit in units
+        ]
+        spacing = max(4, int(params.font_size * 0.12))
+        bg_color = resolve_subtitle_background_color()
+        rounded_bg_enabled = bool(
+            getattr(params, "rounded_subtitle_background", False) and bg_color
+        )
+        pad_x = int(params.font_size * (0.4 if rounded_bg_enabled else 0.6)) if bg_color else 0
+        # Keep the visible group within the normal subtitle width while also
+        # reserving room for the pop canvas.  The latter is allowed to extend
+        # beyond the visible box, but never beyond a small screen margin.
+        animation_max_width = max(1, video_width - 20)
+        rtl = _subtitle_first_strong_is_rtl(phrase)
+
+        def animation_padding(clip):
+            return (
+                (math.ceil(clip.w * 1.48) - clip.w) / 2,
+                (math.ceil(clip.h * 1.48) - clip.h) / 2,
+            )
+
+        stage_clips = []
+        group_count = (len(spans) + max_units - 1) // max_units
+        for group_index in range(group_count):
+            group_first = group_index * max_units
+            group_size = min(max_units, len(units) - group_first)
+            group_start = timeline[group_first][4]
+            group_end = timeline[group_first + group_size - 1][5]
+            group_duration = group_end - group_start
+            group_unit_clips = unit_clips[group_first : group_first + group_size]
+            group_total_width = sum(clip.w for clip in group_unit_clips) + spacing * max(
+                0, group_size - 1
+            )
+            group_animation_padding_x = max(
+                animation_padding(clip)[0] for clip in group_unit_clips
+            )
+            group_stage_width = group_total_width + 2 * pad_x + 2 * math.ceil(
+                group_animation_padding_x
+            )
+            if group_stage_width > animation_max_width:
+                scale = max(
+                    0.1,
+                    animation_max_width / max(1, group_stage_width),
+                )
+                group_unit_clips = [
+                    clip.with_effects([vfx.Resize(scale)]) for clip in group_unit_clips
+                ]
+            (
+                base_box_width,
+                base_box_height,
+                stage_width,
+                stage_height,
+                stage_padding_x,
+                stage_padding_y,
+            ) = _subtitle_word_pop_safe_geometry(
+                [clip.w for clip in group_unit_clips],
+                [clip.h for clip in group_unit_clips],
+                spacing,
+                pad_x,
+                int(params.font_size * 0.35),
+            )
+            x_positions = _subtitle_word_pop_x_positions(
+                [clip.w for clip in group_unit_clips], spacing, base_box_width, rtl
+            )
+            layers = []
+            if bg_color:
+                if rounded_bg_enabled:
+                    background = _rounded_subtitle_background_clip(
+                        width=base_box_width,
+                        height=base_box_height,
+                        color=bg_color,
+                        alpha=140,
+                        radius=max(8, int(params.font_size * 0.4)),
+                    )
+                else:
+                    background = _rounded_subtitle_background_clip(
+                        width=base_box_width,
+                        height=base_box_height,
+                        color=bg_color,
+                        alpha=255,
+                        radius=0,
+                    )
+                layers.append(
+                    background.with_start(0)
+                    .with_duration(group_duration)
+                    .with_position((stage_padding_x, stage_padding_y))
+                )
+
+            for unit_index in range(group_size):
+                timeline_entry = timeline[group_first + unit_index]
+                local_start = timeline_entry[4] - group_start
+                local_end = timeline_entry[5] - group_start
+                new_clip = group_unit_clips[unit_index].with_start(local_start)
+                new_clip = new_clip.with_end(local_end).with_duration(local_end - local_start)
+                animated = _subtitle_caption_pop(new_clip)
+                padding_x = (animated.w - new_clip.w) / 2
+                padding_y = (animated.h - new_clip.h) / 2
+                y = stage_padding_y + (base_box_height - new_clip.h) / 2 - padding_y
+                layers.append(
+                    animated.with_position(
+                        (stage_padding_x + x_positions[unit_index] - padding_x, y)
+                    )
+                )
+                static_duration = group_duration - local_end
+                if static_duration > 0:
+                    static = group_unit_clips[unit_index].with_start(local_end).with_duration(
+                        static_duration
+                    )
+                    static_y = stage_padding_y + int(round((base_box_height - static.h) / 2))
+                    layers.append(
+                        static.with_position(
+                            (stage_padding_x + x_positions[unit_index], static_y)
+                        )
+                    )
+
+            group_stage = CompositeVideoClip(
+                layers, size=(stage_width, stage_height)
+            ).with_start(group_start).with_duration(group_duration)
+            group_stage._subtitle_anchor_height = base_box_height
+            group_stage._subtitle_animation_padding = stage_padding_y
+            stage_clips.append(_position_subtitle_clip(group_stage))
+        return CompositeVideoClip(stage_clips, size=(video_width, video_height)).with_start(
+            start_time
+        ).with_duration(duration)
+
+    def create_text_clip(
+        subtitle_item, _disable_animation=False, _disable_position=False
+    ):
+        params.font_size = int(params.font_size)
+        params.stroke_width = int(params.stroke_width)
+        phrase = str(subtitle_item[1] or "")
+        duration = subtitle_item[0][1] - subtitle_item[0][0]
+        animation = getattr(params, "subtitle_animation", "none")
+        if not _disable_animation and animation == "word_pop":
+            word_pop_clip = _create_word_pop_clip(
+                phrase, float(subtitle_item[0][0]), duration
+            )
+            if word_pop_clip is not None:
+                return word_pop_clip
         max_width = video_width * 0.9
         bg_color = resolve_subtitle_background_color()
         rounded_bg_enabled = bool(
@@ -1275,26 +1608,13 @@ def generate_video(
                 size=size,
                 text_align="center",
             )
-        duration = subtitle_item[0][1] - subtitle_item[0][0]
         _clip = _clip.with_start(subtitle_item[0][0])
         _clip = _clip.with_end(subtitle_item[0][1])
         _clip = _clip.with_duration(duration)
-        if params.subtitle_position == "bottom":
-            _clip = _clip.with_position(("center", video_height * 0.95 - _clip.h))
-        elif params.subtitle_position == "top":
-            _clip = _clip.with_position(("center", video_height * 0.05))
-        elif params.subtitle_position == "custom":
-            # Ensure the subtitle is fully within the screen bounds
-            margin = 10  # Additional margin, in pixels
-            max_y = video_height - _clip.h - margin
-            min_y = margin
-            custom_y = (video_height - _clip.h) * (params.custom_position / 100)
-            custom_y = max(
-                min_y, min(custom_y, max_y)
-            )  # Constrain the y value within the valid range
-            _clip = _clip.with_position(("center", custom_y))
-        else:  # center
-            _clip = _clip.with_position(("center", "center"))
+        if not _disable_animation and animation == "caption_pop":
+            _clip = _subtitle_caption_pop(_clip)
+        if not _disable_position:
+            _clip = _position_subtitle_clip(_clip)
         return _clip
 
     # MoviePy 的 CompositeAudioClip.close() 不会关闭子 AudioFileClip。这里用

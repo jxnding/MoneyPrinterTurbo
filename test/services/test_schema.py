@@ -32,6 +32,16 @@ class TestVideoParams(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     VideoParams(video_subject="Coffee", subtitle_segment_size=value)
 
+    def test_subtitle_animation_defaults_and_values(self):
+        params = VideoParams(video_subject="Coffee")
+        self.assertEqual(params.subtitle_animation, "none")
+        self.assertEqual(
+            VideoParams(video_subject="Coffee", subtitle_animation="word_pop").subtitle_animation,
+            "word_pop",
+        )
+        with self.assertRaises(ValidationError):
+            VideoParams(video_subject="Coffee", subtitle_animation="bounce")
+
     def test_rejects_non_positive_generation_counts(self):
         for field_name in ("video_clip_duration", "video_count"):
             for value in (0, -1, None):

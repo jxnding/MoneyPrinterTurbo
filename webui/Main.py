@@ -613,6 +613,7 @@ def _normalize_task_state(state):
     if state in (
         const.TASK_STATE_COMPLETE,
         const.TASK_STATE_FAILED,
+        const.TASK_STATE_CANCELLED,
         const.TASK_STATE_PROCESSING,
     ):
         return state
@@ -664,11 +665,30 @@ _MATERIAL_PROVIDER_CATEGORIES = {
     "fan_out",
     "other",
 }
+_TERMINAL_TASK_STATES = {
+    const.TASK_STATE_COMPLETE,
+    const.TASK_STATE_FAILED,
+    const.TASK_STATE_CANCELLED,
+}
+
+
+def _task_is_terminal(task):
+    return _normalize_task_state((task or {}).get("state")) in _TERMINAL_TASK_STATES
 
 
 def _copy_task_diagnostics(target, source):
-    """Copy public provider diagnostics into a task summary."""
+    """Copy public diagnostics into a task summary, including cancellation state."""
     source = source or {}
+    for field in (
+        "cancel_requested",
+        "cancel_requested_at",
+        "cancel_reason",
+        "cancel_stage",
+        "canceled_at",
+        "cancel_warning",
+    ):
+        if field in source:
+            target[field] = source[field]
     if "material_provider_results" in source:
         target["material_provider_results"] = source.get(
             "material_provider_results"
@@ -809,6 +829,8 @@ def _task_state_label(state, has_video):
         return tr("Task Status Complete")
     if normalized_state == const.TASK_STATE_FAILED:
         return tr("Task Status Failed")
+    if normalized_state == const.TASK_STATE_CANCELLED:
+        return tr("Task Status Canceled")
     if normalized_state == const.TASK_STATE_PROCESSING:
         return tr("Task Status Processing")
     if has_video:
@@ -822,6 +844,8 @@ def _task_state_filter_key(task):
         return "processing"
     if normalized_state == const.TASK_STATE_FAILED:
         return "failed"
+    if normalized_state == const.TASK_STATE_CANCELLED:
+        return "canceled"
     if normalized_state == const.TASK_STATE_COMPLETE or task["video_file"]:
         return "complete"
     return "history"
@@ -939,14 +963,15 @@ def _collect_task_summaries(limit=20):
             task,
         )
 
+        if _task_is_terminal(task):
+            _remove_active_generation_task(task_id)
+
     for task_id, active_task in list(_active_generation_tasks().items()):
         history_task = history_tasks.get(task_id, {})
-        if history_task and _task_state_filter_key(history_task) in {
-            "complete",
-            "failed",
-        }:
+        if history_task and _task_is_terminal(history_task):
             # 会话中的 active 标记只负责覆盖任务刚提交到状态存储前的极短窗口。
-            # 后台任务结束后必须以真实终态为准，不能把失败任务重新显示为生成中。
+            # 后台任务结束后必须以真实终态为准，不能把终态任务重新显示为生成中。
+            _remove_active_generation_task(task_id)
             continue
 
         task_path = os.path.join(utils.task_dir(), task_id)
@@ -1022,7 +1047,7 @@ def _delete_task(task_id, task_path, task_state=None):
 
     task_snapshot = dict(current_task or {})
     task_snapshot.setdefault("state", task_state)
-    if task_id in _active_generation_tasks():
+    if task_id in _active_generation_tasks() and not _task_is_terminal(task_snapshot):
         task_snapshot["state"] = const.TASK_STATE_PROCESSING
 
     if tm.is_task_busy(task_snapshot):
@@ -1124,7 +1149,7 @@ def _render_task_table(filtered_tasks, key_prefix):
                 row_cols[3].write(f"{task['progress']}%")
 
                 action_cols = row_cols[4].columns(
-                    4,
+                    5,
                     vertical_alignment="center",
                     gap="small",
                 )
@@ -1164,6 +1189,20 @@ def _render_task_table(filtered_tasks, key_prefix):
                         _queue_task_restore(task_id)
 
                 with action_cols[3]:
+                    stop_label = tr("Stop")
+                    stopping = bool(task.get("cancel_requested"))
+                    if st.button(
+                        tr("Stopping") if stopping else stop_label,
+                        key=f"stop_task_{key_prefix}_{task_id}",
+                        use_container_width=True,
+                        icon=":material/stop:",
+                        help=tr("Stopping") if stopping else stop_label,
+                        disabled=not is_processing or stopping,
+                    ):
+                        webui_task.cancel_generation(task_id)
+                        st.rerun()
+
+                with action_cols[4]:
                     delete_label = tr("Delete Task")
                     delete_help = (
                         f"{delete_label} ({tr('Task Status Processing')})"
@@ -1198,6 +1237,7 @@ def _render_task_manager_panel(tasks=None):
         ("processing", tr("Task Status Processing")),
         ("complete", tr("Task Status Complete")),
         ("failed", tr("Task Status Failed")),
+        ("canceled", tr("Task Status Canceled")),
     ]
     tabs = st.tabs(
         [label for _, label in status_tabs],
@@ -1793,10 +1833,24 @@ def _render_generation_task_snapshot(task_id, task):
     progress = max(0, min(100, int(task.get("progress", 0) or 0)))
     if state == const.TASK_STATE_PROCESSING:
         st.info(tr("Generating Video"))
+        if task.get("cancel_requested"):
+            st.warning(tr("Stopping"))
+        elif st.button(
+            tr("Stop"), key=f"stop_generation_{task_id}", icon=":material/stop:"
+        ):
+            webui_task.cancel_generation(task_id)
+            st.rerun()
         st.progress(
             progress,
             text=f"{tr('Task Progress')}: {progress}%",
         )
+        _render_generation_logs(task_id)
+        return
+
+    if state == const.TASK_STATE_CANCELLED:
+        st.warning(tr("Task Status Canceled"))
+        if task.get("cancel_warning"):
+            st.warning(task["cancel_warning"])
         _render_generation_logs(task_id)
         return
 
@@ -1913,7 +1967,11 @@ def _render_running_generation_task(task_id):
         return
 
     state = _normalize_task_state((task or {}).get("state"))
-    if state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED}:
+    if state in {
+        const.TASK_STATE_COMPLETE,
+        const.TASK_STATE_FAILED,
+        const.TASK_STATE_CANCELLED,
+    }:
         _remove_active_generation_task(task_id)
         # 完整页面脚本现在没有耗时生成逻辑，可以安全 rerun 并把结果改为静态
         # 渲染。这样任务结束后不会让浏览器永久保留一个两秒轮询的 Fragment。
@@ -1938,7 +1996,11 @@ def _render_current_generation_task():
         return
 
     state = _normalize_task_state((task or {}).get("state"))
-    if state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED}:
+    if state in {
+        const.TASK_STATE_COMPLETE,
+        const.TASK_STATE_FAILED,
+        const.TASK_STATE_CANCELLED,
+    }:
         _remove_active_generation_task(task_id)
         _render_generation_task_snapshot(task_id, task)
         return

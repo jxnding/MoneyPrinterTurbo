@@ -6,6 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from app.models import const
+from app.services import cancellation
+from app.services import state as sm
 from app.services.loomloom import (
     DEFAULT_BASE_URL,
     DEFAULT_SCRIPT_MARKET_LISTING_ID,
@@ -305,6 +308,32 @@ class TestLoomLoomScriptBackend(unittest.TestCase):
 
         self.assertEqual(result.status, "completed")
         self.backend._sleep.assert_called_once_with(0.01)
+
+    def test_wait_for_run_stops_locally_between_remote_polls(self):
+        """Stopping local polling must leave the paid remote run untouched."""
+        state = sm.MemoryState()
+        state.update_task(
+            "loom-stop",
+            state=const.TASK_STATE_PROCESSING,
+            progress=40,
+        )
+        running = LoomLoomRun("run-1", "running", 1, 0, 0, 0, "")
+        self.backend.get_run = MagicMock(return_value=running)
+        self.backend._uses_default_sleep = False
+
+        def stop_during_sleep(_delay):
+            cancellation.request_cancel("loom-stop", "stop while waiting")
+
+        self.backend._sleep = stop_during_sleep
+        try:
+            with patch.object(sm, "state", state), self.assertRaises(
+                cancellation.TaskCancelled
+            ):
+                self.backend.wait_for_run("run-1", task_id="loom-stop")
+        finally:
+            cancellation.clear("loom-stop")
+
+        self.backend.get_run.assert_called_once_with("run-1")
 
     def test_wait_for_run_logs_a_heartbeat_for_long_running_jobs(self):
         running = LoomLoomRun("run-1", "running", 1, 0, 0, 0, "")

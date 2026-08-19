@@ -17,6 +17,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from loguru import logger
+from app.services import cancellation
 
 
 DEFAULT_RESULT_PORT_NAME = "output"
@@ -276,6 +277,7 @@ class LoomLoomScriptBackend:
         self._credential_provider = credential_provider or (lambda: settings.api_token)
         self._sleep = sleep
         self._clock = clock
+        self._uses_default_sleep = sleep is time.sleep
 
     def prepare_script_batch(
         self,
@@ -412,13 +414,33 @@ class LoomLoomScriptBackend:
             first_error_message=str(run.get("firstErrorMessage", "")).strip(),
         )
 
-    def wait_for_run(self, run_id: str) -> LoomLoomRun:
+    def _sleep_with_cancellation(self, delay: float, task_id: str | None) -> None:
+        if not task_id:
+            self._sleep(delay)
+            return
+        remaining = max(0.0, float(delay))
+        while remaining > 0:
+            cancellation.checkpoint(task_id, "loomloom:wait")
+            interval = min(0.25, remaining)
+            if self._uses_default_sleep:
+                if cancellation.event_for(task_id).wait(interval):
+                    cancellation.checkpoint(task_id, "loomloom:wait")
+            else:
+                self._sleep(interval)
+            remaining -= interval
+        cancellation.checkpoint(task_id, "loomloom:wait")
+
+    def wait_for_run(
+        self, run_id: str, task_id: str | None = None
+    ) -> LoomLoomRun:
         deadline = self._clock() + self.settings.run_timeout_seconds
         started_at = self._clock()
         last_logged_status = None
         last_progress_log_at = started_at
         consecutive_poll_errors = 0
         while True:
+            if task_id:
+                cancellation.checkpoint(task_id, "loomloom:poll:before")
             try:
                 run = self.get_run(run_id)
                 consecutive_poll_errors = 0
@@ -443,8 +465,10 @@ class LoomLoomScriptBackend:
                     f"run_id={run_id}, attempt={consecutive_poll_errors}, "
                     f"delay={retry_delay:g}s, error={type(exc).__name__}"
                 )
-                self._sleep(retry_delay)
+                self._sleep_with_cancellation(retry_delay, task_id)
                 continue
+            if task_id:
+                cancellation.checkpoint(task_id, "loomloom:poll:after")
             now = self._clock()
             progress = run.completed_tasks + run.failed_tasks + run.cancelled_tasks
             # 远端视频任务可能持续数分钟。状态变化时立即记录，状态不变时每
@@ -469,7 +493,7 @@ class LoomLoomScriptBackend:
                     f"LoomLoom run {run.run_id} did not complete within "
                     f"{self.settings.run_timeout_seconds:g} seconds"
                 )
-            self._sleep(self.settings.poll_interval_seconds)
+            self._sleep_with_cancellation(self.settings.poll_interval_seconds, task_id)
 
     def get_script_results(self, run_id: str) -> LoomLoomScriptBatchResult:
         normalized_run_id = self._required_identifier(run_id, "run_id")
@@ -516,10 +540,14 @@ class LoomLoomScriptBackend:
             payload["listingVersionId"] = resolved_listing_version_id
         return payload
 
-    def _list_all_result_rows(self, run_id: str) -> list[dict[str, Any]]:
+    def _list_all_result_rows(
+        self, run_id: str, task_id: str | None = None
+    ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         page_token = ""
         while True:
+            if task_id:
+                cancellation.checkpoint(task_id, "loomloom:results:before")
             params: dict[str, Any] = {"pageSize": 200}
             if page_token:
                 params["pageToken"] = page_token
@@ -528,6 +556,8 @@ class LoomLoomScriptBackend:
                 f"/users/me/runs/{quote(run_id, safe='')}/resultRows",
                 params=params,
             )
+            if task_id:
+                cancellation.checkpoint(task_id, "loomloom:results:after")
             items = response.get("items", [])
             if not isinstance(items, list) or not all(
                 isinstance(item, dict) for item in items
@@ -720,7 +750,7 @@ class LoomLoomVideoBackend(LoomLoomScriptBackend):
         return LoomLoomVideoBatch(input_rows=rows)
 
     def download_video_results(
-        self, run_id: str, destination_dir: str
+        self, run_id: str, destination_dir: str, task_id: str | None = None
     ) -> tuple[str, ...]:
         normalized_run_id = self._required_identifier(run_id, "run_id")
         raw_destination = str(destination_dir or "").strip()
@@ -730,7 +760,7 @@ class LoomLoomVideoBackend(LoomLoomScriptBackend):
         os.makedirs(normalized_destination, exist_ok=True)
 
         rows = sorted(
-            self._list_all_result_rows(normalized_run_id),
+            self._list_all_result_rows(normalized_run_id, task_id=task_id),
             key=lambda row: self._integer(row, "rowIndex"),
         )
         if not rows:
@@ -749,7 +779,9 @@ class LoomLoomVideoBackend(LoomLoomScriptBackend):
             destination = os.path.join(
                 normalized_destination, f"loomloom-video-{row_index + 1:02d}.mp4"
             )
-            self._download_video_artifact(artifact["accessUrl"], destination)
+            self._download_video_artifact(
+                artifact["accessUrl"], destination, task_id=task_id
+            )
             downloaded.append(destination)
             logger.info(
                 "downloaded LoomLoom video artifact: "
@@ -781,7 +813,9 @@ class LoomLoomVideoBackend(LoomLoomScriptBackend):
             raise LoomLoomAPIError("video artifact accessUrl must be HTTP(S)")
         return {**matching[0], "accessUrl": access_url}
 
-    def _download_video_artifact(self, access_url: str, destination: str) -> None:
+    def _download_video_artifact(
+        self, access_url: str, destination: str, task_id: str | None = None
+    ) -> None:
         temporary = destination + ".part"
         downloaded_bytes = 0
         response = None
@@ -797,6 +831,8 @@ class LoomLoomVideoBackend(LoomLoomScriptBackend):
                 raise LoomLoomAPIError("video artifact exceeds the download limit")
             with open(temporary, "wb") as output:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if task_id:
+                        cancellation.checkpoint(task_id, "materials:download")
                     if not chunk:
                         continue
                     downloaded_bytes += len(chunk)

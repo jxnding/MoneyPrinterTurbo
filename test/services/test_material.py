@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -581,6 +582,58 @@ class TestMaterialTlsVerification(unittest.TestCase):
 
             self.assertTrue(os.path.exists(video_path))
             self.assertTrue(get.call_args.kwargs["verify"])
+
+    def test_concurrent_same_url_downloads_share_locked_cache_path(self):
+        """Concurrent tasks must not overwrite each other's partial cache file."""
+        config.app.pop("tls_verify", None)
+        config.proxy.clear()
+
+        class FakeVideoResponse:
+            content = b"same-video"
+
+            def close(self):
+                return None
+
+        class FakeVideoFileClip:
+            duration = 1
+            fps = 24
+
+            def __init__(self, path):
+                self.path = path
+
+            def close(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch(
+                    "app.services.material.requests.get",
+                    return_value=FakeVideoResponse(),
+                ) as get,
+                patch("app.services.material.VideoFileClip", FakeVideoFileClip),
+                ThreadPoolExecutor(max_workers=2) as executor,
+            ):
+                futures = [
+                    executor.submit(
+                        material.save_video,
+                        "https://example.com/shared.mp4?token=one",
+                        temp_dir,
+                    ),
+                    executor.submit(
+                        material.save_video,
+                        "https://example.com/shared.mp4?token=two",
+                        temp_dir,
+                    ),
+                ]
+                paths = [future.result() for future in futures]
+
+            self.assertEqual(paths[0], paths[1])
+            self.assertTrue(os.path.exists(paths[0]))
+            self.assertEqual(get.call_count, 1)
+            self.assertEqual(
+                [name for name in os.listdir(temp_dir) if name.endswith(".part")],
+                [],
+            )
 
     def test_download_videos_accepts_plain_string_concat_mode(self):
         """

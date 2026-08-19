@@ -6,7 +6,7 @@ from typing import Union
 
 from fastapi import BackgroundTasks, Depends, Path, Query, Request, UploadFile
 from fastapi.params import File
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from loguru import logger
 
 from app.config import config
@@ -22,6 +22,7 @@ from app.models.schema import (
     BgmUploadResponse,
     SubtitleRequest,
     TaskDeletionResponse,
+    TaskCancelRequest,
     TaskListResponse,
     TaskQueryRequest,
     TaskQueryResponse,
@@ -314,6 +315,41 @@ def get_task(
 
     raise HttpException(
         task_id=task_id, status_code=404, message=f"{request_id}: task not found"
+    )
+
+
+@router.post(
+    "/tasks/{task_id}/cancel",
+    response_model=TaskQueryResponse,
+    summary="Request cooperative task cancellation",
+)
+def cancel_task(
+    request: Request,
+    task_id: str = Path(..., description="Task ID"),
+    body: TaskCancelRequest | None = None,
+):
+    request_id = base.get_task_id(request)
+    try:
+        status, task = task_manager.cancel_task(
+            task_id, reason=(body.reason if body else "")
+        )
+    except Exception as exc:
+        logger.exception(
+            f"failed to cancel task, request_id={request_id}, task_id={task_id}, error={exc}"
+        )
+        raise HttpException(
+            task_id=task_id,
+            status_code=503,
+            message=f"{request_id}: cancellation service unavailable",
+        )
+    if status == 404 or task is None:
+        raise HttpException(
+            task_id=task_id, status_code=404, message=f"{request_id}: task not found"
+        )
+    public_task = _public_task_data(task)
+    return JSONResponse(
+        status_code=status,
+        content=utils.get_response(status, public_task),
     )
 
 

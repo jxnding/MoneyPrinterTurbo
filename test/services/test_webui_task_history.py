@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import re
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.models import const
 from app.models.schema import VideoParams
 
 
@@ -34,6 +36,7 @@ TASK_HISTORY_CONSTANTS = {
     "_MATERIAL_PROVIDER_NAMES",
     "_MATERIAL_PROVIDER_STATUSES",
     "_MATERIAL_PROVIDER_CATEGORIES",
+    "_TERMINAL_TASK_STATES",
 }
 
 
@@ -60,6 +63,7 @@ def _load_task_history_helpers():
         "re": re,
         "Mapping": Mapping,
         "VideoParams": VideoParams,
+        "const": const,
         "logger": MagicMock(),
         "utils": SimpleNamespace(task_dir=lambda: ""),
         "_safe_load_task_script": lambda _task_path: {},
@@ -80,6 +84,51 @@ get_unmet_restore_upload_requirements = TASK_HISTORY_NAMESPACE[
     "_get_unmet_restore_upload_requirements"
 ]
 load_task_restore_payload = TASK_HISTORY_NAMESPACE["_load_task_restore_payload"]
+
+
+def _load_task_summary_helpers():
+    tree = ast.parse(WEBUI_MAIN.read_text(encoding="utf-8"))
+    selected_nodes = []
+    names = {
+        "_TERMINAL_TASK_STATES",
+        "_normalize_task_state",
+        "_task_is_terminal",
+        "_copy_task_diagnostics",
+        "_active_generation_tasks",
+        "_remove_active_generation_task",
+        "_task_state_filter_key",
+        "_scan_history_tasks",
+        "_collect_task_summaries",
+        "_delete_task",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in names
+            for target in node.targets
+        ):
+            selected_nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in names:
+            selected_nodes.append(node)
+
+    namespace = {
+        "os": os,
+        "datetime": __import__("datetime").datetime,
+        "const": const,
+        "st": SimpleNamespace(session_state={}),
+        "utils": SimpleNamespace(task_dir=lambda: ""),
+        "sm": SimpleNamespace(state=None),
+        "tm": SimpleNamespace(is_task_busy=lambda _task: False),
+        "shutil": shutil,
+        "logger": MagicMock(),
+        "_safe_load_task_script": lambda _path: {},
+        "_find_final_task_video": lambda _path: "",
+    }
+    module = ast.fix_missing_locations(ast.Module(body=selected_nodes, type_ignores=[]))
+    exec(compile(module, str(WEBUI_MAIN), "exec"), namespace)
+    return namespace
+
+
+TASK_SUMMARY_NAMESPACE = _load_task_summary_helpers()
 
 
 def test_find_final_task_video_ignores_intermediate_files(tmp_path):
@@ -271,3 +320,92 @@ def test_restore_payload_keeps_modern_provider_strategy_order(tmp_path, mode, pr
 
     assert payload["params"]["material_provider_mode"] == mode
     assert payload["params"]["material_providers"] == providers
+
+
+def test_task_diagnostics_preserve_cancellation_fields():
+    target = {"task_id": "background", "state": const.TASK_STATE_CANCELLED}
+    TASK_SUMMARY_NAMESPACE["_copy_task_diagnostics"](
+        target,
+        {
+            "cancel_requested": True,
+            "cancel_requested_at": "2026-08-19T10:00:00+00:00",
+            "cancel_reason": "Stopped from WebUI",
+            "cancel_stage": "materials",
+            "canceled_at": "2026-08-19T10:00:01+00:00",
+        },
+    )
+
+    assert target["cancel_requested"] is True
+    assert target["cancel_reason"] == "Stopped from WebUI"
+    assert target["cancel_stage"] == "materials"
+    assert target["canceled_at"] == "2026-08-19T10:00:01+00:00"
+
+
+def test_cancelled_background_refresh_clears_active_entry(tmp_path):
+    namespace = TASK_SUMMARY_NAMESPACE
+
+    class State:
+        def get_all_tasks(self, _page, _page_size):
+            return (
+                [
+                    {
+                        "task_id": "background-cancelled",
+                        "state": const.TASK_STATE_CANCELLED,
+                        "progress": 37,
+                        "video_subject": "Background stop",
+                        "cancel_requested": True,
+                        "cancel_reason": "Stopped from WebUI",
+                        "cancel_stage": "materials",
+                    }
+                ],
+                1,
+            )
+
+    namespace["utils"] = SimpleNamespace(task_dir=lambda: str(tmp_path))
+    namespace["sm"].state = State()
+    namespace["st"].session_state["active_generation_tasks"] = {
+        "background-cancelled": {"subject": "Background stop", "mtime": 1},
+        "still-running": {"subject": "Still running", "mtime": 2},
+    }
+
+    first = namespace["_collect_task_summaries"]()
+    second = namespace["_collect_task_summaries"]()
+    cancelled = next(
+        item for item in first if item["task_id"] == "background-cancelled"
+    )
+
+    assert cancelled["state"] == const.TASK_STATE_CANCELLED
+    assert cancelled["cancel_requested"] is True
+    assert "background-cancelled" not in namespace["st"].session_state[
+        "active_generation_tasks"
+    ]
+    assert next(
+        item for item in second if item["task_id"] == "background-cancelled"
+    )["state"] == const.TASK_STATE_CANCELLED
+
+
+def test_cancelled_background_task_can_be_deleted(tmp_path):
+    namespace = TASK_SUMMARY_NAMESPACE
+    task_id = "cancelled-background"
+    task_path = tmp_path / task_id
+    task_path.mkdir()
+    deleted = []
+
+    class State:
+        def get_task(self, _task_id):
+            return {
+                "state": const.TASK_STATE_CANCELLED,
+                "cancel_requested": True,
+                "cancel_stage": "terminal",
+            }
+
+        def delete_task(self, value):
+            deleted.append(value)
+
+    namespace["utils"] = SimpleNamespace(task_dir=lambda: str(tmp_path))
+    namespace["sm"].state = State()
+    namespace["st"].session_state["active_generation_tasks"] = {task_id: {}}
+
+    assert namespace["_delete_task"](task_id, str(task_path), const.TASK_STATE_CANCELLED)
+    assert deleted == [task_id]
+    assert not task_path.exists()

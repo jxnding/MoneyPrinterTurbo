@@ -10,6 +10,7 @@ from app.models import const
 from app.models.schema import VideoParams
 from app.services import state as sm
 from app.services import task as tm
+from app.services import cancellation
 
 FUNC_MAP = {
     "start": tm.start,
@@ -18,6 +19,8 @@ FUNC_MAP = {
 
 
 class RedisTaskManager(TaskManager):
+    queue_tombstones_key = "task_queue:tombstones"
+
     def __init__(
         self,
         max_concurrent_tasks: int,
@@ -30,12 +33,34 @@ class RedisTaskManager(TaskManager):
     def create_queue(self):
         return "task_queue"
 
+    def mark_task_tombstone(self, task_id: str) -> None:
+        # Unlike the in-process fallback, Redis workers may dequeue from a
+        # different process.  Keep the marker in Redis, outside the task hash,
+        # so DELETE cannot erase the cancellation decision before dequeue.
+        self.redis_client.sadd(self.queue_tombstones_key, str(task_id))
+
+    def is_task_tombstoned(self, task_id: str) -> bool:
+        result = self.redis_client.sismember(
+            self.queue_tombstones_key, str(task_id)
+        )
+        return result is True or result == 1 or result == b"1" or result == "1"
+
+    def consume_task_tombstone(self, task_id: str) -> None:
+        self.redis_client.srem(self.queue_tombstones_key, str(task_id))
+
     def enqueue(self, task: Dict):
+        task_kwargs = task.get("kwargs", {})
+        task_id = task_kwargs.get("task_id")
+        if task_id and cancellation.is_cancel_requested(task_id):
+            # Re-check under the manager lock immediately before pushing. A stop
+            # accepted before enqueue therefore becomes terminal without waiting
+            # for another process to pop a tombstone.
+            cancellation.finalize(task_id, stage="queue")
+            return
         task_with_serializable_params = task.copy()
         # task.copy() 只复制最外层字典；如果直接改写嵌套 kwargs，会把调用方
         # 持有的 VideoParams 同步替换成 dict。后续日志或重试仍可能读取原任务，
         # 因此这里单独复制 kwargs，确保序列化过程没有意外副作用。
-        task_kwargs = task.get("kwargs", {})
         task_with_serializable_params["kwargs"] = task_kwargs.copy()
 
         if "params" in task_kwargs and hasattr(task_kwargs["params"], "model_dump"):
@@ -46,6 +71,29 @@ class RedisTaskManager(TaskManager):
         # 将函数对象转换为其名称
         task_with_serializable_params["func"] = task["func"].__name__
         self.redis_client.rpush(self.queue, json.dumps(task_with_serializable_params))
+        if task_id:
+            self._queued_task_ids.add(task_id)
+
+    def is_task_queued(self, task_id: str) -> bool:
+        # Redis is authoritative here. The local set only describes entries
+        # this process enqueued; another worker may have popped the item already
+        # and immediately cancellation must not misclassify that running task as
+        # queued. If Redis cannot be read, fail closed and leave the worker to
+        # observe the persisted cancellation checkpoint.
+        try:
+            entries = self.redis_client.lrange(self.queue, 0, -1)
+        except Exception:
+            return False
+        for entry in entries or ():
+            if isinstance(entry, bytes):
+                entry = entry.decode("utf-8")
+            try:
+                payload = json.loads(entry)
+            except (TypeError, ValueError):
+                continue
+            if payload.get("kwargs", {}).get("task_id") == task_id:
+                return True
+        return False
 
     def dequeue(self):
         # 循环而非单次弹出：某个任务在入队时可能满足当时的 VideoParams 校验规则，
@@ -60,6 +108,15 @@ class RedisTaskManager(TaskManager):
                 return None
 
             task_info = json.loads(task_json)
+            task_id = task_info.get("kwargs", {}).get("task_id")
+            if task_id:
+                self._queued_task_ids.discard(task_id)
+            tombstoned = task_id and self.is_task_tombstoned(task_id)
+            if task_id and (tombstoned or cancellation.is_cancel_requested(task_id)):
+                if tombstoned:
+                    self.consume_task_tombstone(task_id)
+                cancellation.finalize(task_id, stage="queue")
+                continue
             # 将函数名称转换回函数对象
             task_info["func"] = FUNC_MAP[task_info["func"]]
 

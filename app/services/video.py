@@ -10,7 +10,9 @@ import unicodedata
 from contextlib import ExitStack, redirect_stdout
 from functools import lru_cache
 from typing import List
+from uuid import uuid4
 from loguru import logger
+from proglog import ProgressBarLogger
 import numpy as np
 from moviepy import (
     AudioFileClip,
@@ -35,8 +37,10 @@ from app.models.schema import (
     VideoTransitionMode,
 )
 from app.services import bgm as bgm_service
+from app.services import cancellation
 from app.services.utils import video_effects
 from app.utils import file_security, utils
+
 
 class SubClippedVideoClip:
     def __init__(
@@ -89,6 +93,34 @@ _SUPPORTED_VIDEO_CODECS = (
     "h264_videotoolbox",
 )
 _runtime_disabled_video_codecs = set()
+
+
+class _CancellationMoviePyLogger(ProgressBarLogger):
+    """Small best-effort MoviePy logger that checks cancellation progress bars."""
+
+    def __init__(self, task_id: str):
+        super().__init__()
+        self.task_id = task_id
+
+    def bars_callback(self, bar, attr, value, old_value=None, **_kwargs):
+        # ``proglog`` passes the previous value as a fourth positional
+        # argument.  Accept it even though cancellation only needs the current
+        # progress event; otherwise a real MoviePy render fails before the
+        # first cooperative checkpoint can run.
+        del old_value
+        try:
+            cancellation.checkpoint(self.task_id, f"moviepy:{bar}:{attr}")
+        except cancellation.TaskCancelled:
+            raise
+
+    def message(self, *_args, **_kwargs):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
 
 
 def _get_required_video_duration(audio_duration: float) -> float:
@@ -276,7 +308,9 @@ def _get_temp_audio_dir(output_dir: str) -> str:
     return output_dir
 
 
-def _fallback_write_videofile(clip, output_file: str, failed_codec: str, reason: str, **kwargs):
+def _fallback_write_videofile(
+    clip, output_file: str, failed_codec: str, reason: str, **kwargs
+):
     """
     硬件编码失败后用 libx264 重试，只有重试成功才禁用该硬件编码器。
 
@@ -289,7 +323,9 @@ def _fallback_write_videofile(clip, output_file: str, failed_codec: str, reason:
     return _DEFAULT_VIDEO_CODEC
 
 
-def _write_videofile_with_codec_fallback(clip, output_file: str, codec: str, **kwargs):
+def _write_videofile_with_codec_fallback(
+    clip, output_file: str, codec: str, task_id: str | None = None, **kwargs
+):
     """
     使用指定编码器写出视频，失败时自动用 libx264 重试一次。
 
@@ -297,9 +333,13 @@ def _write_videofile_with_codec_fallback(clip, output_file: str, codec: str, **k
     生成任务不能因为高级编码器不可用而整体失败，所以这里把回退集中处理。
     """
     effective_codec = _get_effective_video_codec(codec)
+    if task_id and kwargs.get("logger") is None:
+        kwargs["logger"] = _CancellationMoviePyLogger(task_id)
     try:
         clip.write_videofile(output_file, codec=effective_codec, **kwargs)
         return effective_codec
+    except cancellation.TaskCancelled:
+        raise
     except Exception as exc:
         if effective_codec == _DEFAULT_VIDEO_CODEC:
             raise
@@ -335,6 +375,7 @@ def concat_video_clips_with_ffmpeg(
     threads: int,
     output_dir: str,
     max_duration: float | None = None,
+    task_id: str | None = None,
 ):
     concat_list_file = os.path.join(output_dir, "ffmpeg-concat-list.txt")
     with open(concat_list_file, "w", encoding="utf-8") as fp:
@@ -367,12 +408,40 @@ def concat_video_clips_with_ffmpeg(
         command = build_command(codec)
         # 使用 ffmpeg 只做一次串联与编码，避免 MoviePy 逐段合并时反复重编码，
         # 从而降低画质劣化与颜色偏移风险。
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        if not task_id:
+            # Compatibility for direct library callers; generation itself always
+            # supplies task_id and uses the tracked process path below.
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+        else:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                while True:
+                    try:
+                        stdout, stderr = process.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancellation.is_cancel_requested(task_id):
+                            process.terminate()
+                            try:
+                                process.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait(timeout=2)
+                            raise cancellation.TaskCancelled(task_id, "combine:ffmpeg")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            result = subprocess.CompletedProcess(
+                command, process.returncode, stdout, stderr
+            )
         if result.returncode != 0:
             error_message = (result.stderr or result.stdout or "").strip()
             raise RuntimeError(error_message or "ffmpeg concat failed")
@@ -382,6 +451,11 @@ def concat_video_clips_with_ffmpeg(
         effective_codec = _get_effective_video_codec()
         try:
             return run_concat(effective_codec)
+        except cancellation.TaskCancelled:
+            # A stopped hardware encode is not an encoder failure. Retrying the
+            # same canceled work with libx264 would briefly restart FFmpeg and
+            # delay the task's transition to Canceled.
+            raise
         except Exception as exc:
             if effective_codec == _DEFAULT_VIDEO_CODEC:
                 raise
@@ -453,39 +527,40 @@ def _open_video_clip_quietly(video_path: str, audio: bool = False) -> VideoFileC
 def close_clip(clip):
     if clip is None:
         return
-        
+
     try:
         # close main resources
-        if hasattr(clip, 'reader') and clip.reader is not None:
+        if hasattr(clip, "reader") and clip.reader is not None:
             clip.reader.close()
-            
+
         # close audio resources
-        if hasattr(clip, 'audio') and clip.audio is not None:
-            if hasattr(clip.audio, 'reader') and clip.audio.reader is not None:
+        if hasattr(clip, "audio") and clip.audio is not None:
+            if hasattr(clip.audio, "reader") and clip.audio.reader is not None:
                 clip.audio.reader.close()
             del clip.audio
-            
+
         # close mask resources
-        if hasattr(clip, 'mask') and clip.mask is not None:
-            if hasattr(clip.mask, 'reader') and clip.mask.reader is not None:
+        if hasattr(clip, "mask") and clip.mask is not None:
+            if hasattr(clip.mask, "reader") and clip.mask.reader is not None:
                 clip.mask.reader.close()
             del clip.mask
-            
+
         # handle child clips in composite clips
-        if hasattr(clip, 'clips') and clip.clips:
+        if hasattr(clip, "clips") and clip.clips:
             for child_clip in clip.clips:
                 if child_clip is not clip:  # avoid possible circular references
                     close_clip(child_clip)
-            
+
         # clear clip list
-        if hasattr(clip, 'clips'):
+        if hasattr(clip, "clips"):
             clip.clips = []
-            
+
     except Exception as e:
         logger.error(f"failed to close clip: {str(e)}")
-    
+
     del clip
     gc.collect()
+
 
 def delete_files(files: List[str] | str):
     if isinstance(files, str):
@@ -518,9 +593,7 @@ def get_bgm_file(bgm_type: str = "random", bgm_file: str = ""):
         except ValueError as exc:
             # API 请求里的 bgm_file 来自用户输入，只允许解析到用户 BGM 或内置
             # 歌曲目录，阻止 MoviePy 读取配置、密钥等任意服务器文件。
-            logger.warning(
-                f"reject unsafe bgm file: {bgm_file}, error: {str(exc)}"
-            )
+            logger.warning(f"reject unsafe bgm file: {bgm_file}, error: {str(exc)}")
             return ""
         return resolved_bgm_file
 
@@ -545,6 +618,7 @@ def combine_videos(
     max_clip_duration: int = 5,
     threads: int = 2,
     clip_speed: float = 1.0,
+    task_id: str | None = None,
 ) -> str:
     audio_clip = AudioFileClip(audio_file)
     try:
@@ -583,11 +657,13 @@ def combine_videos(
     subclipped_items = []
     video_duration = 0
     for video_path in video_paths:
+        if task_id:
+            cancellation.checkpoint(task_id, "combine:material")
         clip = _open_video_clip_quietly(video_path)
         clip_duration = clip.duration
         clip_w, clip_h = clip.size
         close_clip(clip)
-        
+
         start_time = 0
 
         while start_time < clip_duration:
@@ -616,21 +692,23 @@ def combine_videos(
         subclipped_items=subclipped_items,
         concat_mode=video_concat_mode,
     )
-        
+
     logger.debug(f"total subclipped items: {len(subclipped_items)}")
-    
+
     # Add downloaded clips over and over until the duration of the audio (max_duration) has been reached
     for i, subclipped_item in enumerate(subclipped_items):
+        if task_id:
+            cancellation.checkpoint(task_id, "combine:clip")
         if video_duration >= required_video_duration:
             break
-        
+
         logger.debug(
-            f"processing clip {i+1}: {subclipped_item.width}x{subclipped_item.height}, "
+            f"processing clip {i + 1}: {subclipped_item.width}x{subclipped_item.height}, "
             f"source: {os.path.basename(subclipped_item.source_file_path)}, "
             f"current duration: {video_duration:.2f}s, "
             f"remaining: {required_video_duration - video_duration:.2f}s"
         )
-        
+
         try:
             clip = _open_video_clip_quietly(subclipped_item.file_path).subclipped(
                 subclipped_item.start_time, subclipped_item.end_time
@@ -646,8 +724,10 @@ def combine_videos(
             if clip_w != video_width or clip_h != video_height:
                 clip_ratio = clip.w / clip.h
                 video_ratio = video_width / video_height
-                logger.debug(f"resizing clip, source: {clip_w}x{clip_h}, ratio: {clip_ratio:.2f}, target: {video_width}x{video_height}, ratio: {video_ratio:.2f}")
-                
+                logger.debug(
+                    f"resizing clip, source: {clip_w}x{clip_h}, ratio: {clip_ratio:.2f}, target: {video_width}x{video_height}, ratio: {video_ratio:.2f}"
+                )
+
                 if clip_ratio == video_ratio:
                     clip = clip.resized(new_size=(video_width, video_height))
                 else:
@@ -659,10 +739,14 @@ def combine_videos(
                     new_width = int(clip_w * scale_factor)
                     new_height = int(clip_h * scale_factor)
 
-                    background = ColorClip(size=(video_width, video_height), color=(0, 0, 0)).with_duration(clip_duration)
-                    clip_resized = clip.resized(new_size=(new_width, new_height)).with_position("center")
+                    background = ColorClip(
+                        size=(video_width, video_height), color=(0, 0, 0)
+                    ).with_duration(clip_duration)
+                    clip_resized = clip.resized(
+                        new_size=(new_width, new_height)
+                    ).with_position("center")
                     clip = CompositeVideoClip([background, clip_resized])
-                    
+
             shuffle_side = random.choice(["left", "right", "top", "bottom"])
             if transition_value in (None, VideoTransitionMode.none.value):
                 clip = clip
@@ -692,16 +776,19 @@ def combine_videos(
 
             if clip.duration > max_clip_duration:
                 clip = clip.subclipped(0, max_clip_duration)
-                
+
             # wirte clip to temp file
-            clip_file = f"{output_dir}/temp-clip-{i+1}.mp4"
+            clip_file = f"{output_dir}/temp-clip-{i + 1}.mp4"
             _write_videofile_with_codec_fallback(
                 clip,
                 clip_file,
                 codec=_get_configured_video_codec(),
+                task_id=task_id,
                 logger=None,
                 fps=fps,
             )
+            if task_id:
+                cancellation.checkpoint(task_id, "combine:clip-written")
 
             # Store clip duration before closing
             clip_duration_saved = clip.duration
@@ -717,10 +804,12 @@ def combine_videos(
                 )
             )
             video_duration += clip_duration_saved
-            
+
+        except cancellation.TaskCancelled:
+            raise
         except Exception as e:
             logger.error(f"failed to process clip: {str(e)}")
-    
+
     # loop processed clips until the video duration covers the audio duration and the small safety margin.
     if video_duration < required_video_duration:
         logger.warning(
@@ -736,15 +825,15 @@ def combine_videos(
         logger.info(
             f"video duration: {video_duration:.2f}s, audio duration: {audio_duration:.2f}s, "
             f"required duration: {required_video_duration:.2f}s, "
-            f"looped {len(processed_clips)-len(base_clips)} clips"
+            f"looped {len(processed_clips) - len(base_clips)} clips"
         )
-     
+
     # merge video clips progressively, avoid loading all videos at once to avoid memory overflow
     logger.info("starting clip merging process")
     if not processed_clips:
         logger.warning("no clips available for merging")
         return combined_video_path
-    
+
     clip_files = [clip.file_path for clip in processed_clips]
     logger.info(f"concatenating {len(clip_files)} clips with ffmpeg")
     concat_video_clips_with_ffmpeg(
@@ -753,11 +842,12 @@ def combine_videos(
         threads=threads,
         output_dir=output_dir,
         max_duration=audio_duration,
+        task_id=task_id,
     )
-    
+
     # clean temp files
     delete_files(clip_files)
-            
+
     logger.info("video combining completed")
     return combined_video_path
 
@@ -975,6 +1065,7 @@ def generate_video(
     output_file: str,
     params: VideoParams,
     bgm_file_override: str | None = None,
+    task_id: str | None = None,
 ) -> bool:
     """
     合成最终视频，并返回本次背景音乐处理是否成功。
@@ -1200,9 +1291,7 @@ def generate_video(
             video_clip = CompositeVideoClip([video_clip, *text_clips])
             clip_stack.callback(video_clip.close)
 
-        bgm_enabled = bgm_service.should_use_bgm(
-            params.bgm_type, params.bgm_volume
-        )
+        bgm_enabled = bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
         if not bgm_enabled and params.bgm_type:
             # 所有 BGM 来源共用这一条短路规则。音量不大于 0 时不能解析随机或
             # 自定义文件，也不能加载提供商返回的文件，避免无意义的 IO 和混音。
@@ -1256,6 +1345,7 @@ def generate_video(
             final_video_clip,
             output_file=output_file,
             codec=_get_configured_video_codec(),
+            task_id=task_id,
             audio_codec=audio_codec,
             audio_fps=output_audio_fps,
             audio_bitrate=audio_bitrate,
@@ -1267,7 +1357,9 @@ def generate_video(
         return bgm_mix_succeeded
 
 
-def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
+def preprocess_video(
+    materials: List[MaterialInfo], clip_duration=4, task_id: str | None = None
+):
     # WebUI 在某些二次生成场景下可能传入空素材列表，这里直接返回空结果，避免抛出 NoneType 异常。
     if not materials:
         return []
@@ -1277,6 +1369,8 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
     local_videos_dir = utils.storage_dir("local_videos", create=True)
 
     for material in materials:
+        if task_id:
+            cancellation.checkpoint(task_id, "materials:preprocess")
         if not material.url:
             continue
 
@@ -1295,6 +1389,8 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
             continue
 
         ext = utils.parse_extension(material_source_path)
+        final_clip = None
+        temporary_video_file = None
         try:
             # 图片素材直接按图片方式读取，避免先走 VideoFileClip 误判后触发不稳定的回退分支。
             if ext in const.FILE_TYPE_IMAGES:
@@ -1303,12 +1399,16 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
                 )
             else:
                 clip = _open_video_clip_quietly(material_source_path)
+        except cancellation.TaskCancelled:
+            raise
         except Exception:
             # 非标准扩展名或探测失败时再回退到图片模式，兼容历史上直接传本地图片路径的情况。
             try:
                 clip, material_source_path = _open_image_clip_with_fallback(
                     material_source_path
                 )
+            except cancellation.TaskCancelled:
+                raise
             except Exception as exc:
                 logger.warning(
                     f"skip unreadable local material: {material.url}, error: {str(exc)}"
@@ -1352,7 +1452,27 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
 
                 # Output the video to a file.
                 video_file = f"{material_source_path}.mp4"
-                final_clip.write_videofile(video_file, fps=30, logger=None)
+                # Keep MoviePy output private until it is complete. A stop in
+                # the encoder must not leave a valid-looking local material
+                # path that a later task might mistake for a finished render.
+                # Keep .mp4 as the final suffix because FFmpeg infers the muxer
+                # from the output extension.
+                temporary_video_file = f"{video_file}.{uuid4().hex}.part.mp4"
+                _write_videofile_with_codec_fallback(
+                    final_clip,
+                    temporary_video_file,
+                    codec=_get_configured_video_codec(),
+                    task_id=task_id,
+                    fps=30,
+                    logger=None,
+                )
+                if os.path.exists(temporary_video_file):
+                    if task_id:
+                        cancellation.checkpoint(
+                            task_id, "materials:preprocess:before-commit"
+                        )
+                    os.replace(temporary_video_file, video_file)
+                temporary_video_file = None
                 close_clip(clip)
                 close_clip(final_clip)
                 material.url = video_file
@@ -1363,10 +1483,26 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
                 # Update url to the resolved absolute path so that downstream
                 # stages (combine_videos) can open the file without re-resolving.
                 material.url = material_source_path
+        except cancellation.TaskCancelled:
+            close_clip(clip)
+            close_clip(locals().get("final_clip"))
+            if temporary_video_file:
+                try:
+                    os.remove(temporary_video_file)
+                except FileNotFoundError:
+                    pass
+            raise
         except Exception:
             close_clip(clip)
+            if temporary_video_file:
+                try:
+                    os.remove(temporary_video_file)
+                except FileNotFoundError:
+                    pass
             raise
 
         valid_materials.append(material)
+        if task_id:
+            cancellation.checkpoint(task_id, "materials:preprocess:after")
 
     return valid_materials

@@ -117,17 +117,64 @@ class TestTaskService(unittest.TestCase):
                 "pitch": 2,
             },
         )
+        usage = []
         with (
             patch.dict(tm.config.minimax_tts, {"model_id": "after", "pitch": 9}),
             patch.object(tm.voice, "tts", return_value=object()) as synthesize,
             patch.object(tm.voice, "get_audio_duration", return_value=2),
             patch.object(tm, "_publish_narration_stage"),
         ):
-            result = tm.generate_audio("frozen-tts", params, "same script")
+            result = tm.generate_audio("frozen-tts", params, "same script", usage=usage)
 
         self.assertEqual(result[1], 2)
         self.assertEqual(synthesize.call_args.kwargs["tts_settings"]["model"], "before")
         self.assertEqual(synthesize.call_args.kwargs["tts_settings"]["pitch"], 2)
+        self.assertIn(
+            {
+                "stage": "tts",
+                "provider": "minimax-tts",
+                "model": "before",
+                "used": True,
+            },
+            usage,
+        )
+
+    def test_narration_fingerprint_uses_frozen_tts_context_after_config_drift(self):
+        params = VideoParams(
+            video_subject="frozen cache key",
+            voice_name="minimax:voice",
+            voice_rate=1.1,
+            frozen_tts_identity={"provider": "minimax-tts", "model": "before"},
+            frozen_tts_settings={
+                "voice_name": "minimax:voice",
+                "model": "before",
+                "voice_rate": 1.1,
+                "pitch": 2,
+                "sample_rate": 32000,
+                "bitrate": 128000,
+                "channel": 1,
+                "audio_format": "mp3",
+            },
+        )
+
+        with patch.dict(
+            tm.config.minimax_tts,
+            {"model_id": "worker-a", "pitch": 8},
+        ):
+            first_fingerprint, first_identity = tm._narration_fingerprint(
+                params, "same script"
+            )
+        with patch.dict(
+            tm.config.minimax_tts,
+            {"model_id": "worker-b", "pitch": -4},
+        ):
+            second_fingerprint, second_identity = tm._narration_fingerprint(
+                params, "same script"
+            )
+
+        self.assertEqual(first_fingerprint, second_fingerprint)
+        self.assertEqual(first_identity, {"provider": "minimax-tts", "model": "before"})
+        self.assertEqual(second_identity, first_identity)
 
     def test_is_task_busy_covers_generation_and_cross_posting(self):
         """删除入口必须同时识别视频生成和跨平台发布的活跃状态。"""

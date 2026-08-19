@@ -1295,6 +1295,9 @@ def _load_task_restore_payload(task_id):
         params_input["video_script"] = script_data["script"]
     if script_data.get("search_terms"):
         params_input["video_terms"] = script_data["search_terms"]
+    # Regeneration always creates a new immutable child task. The service will
+    # validate fingerprints/checksums before reusing any completed parent stage.
+    params_input["reuse_from_task_id"] = str(task_id)
 
     try:
         params = VideoParams.model_validate(params_input).model_dump(mode="json")
@@ -1340,6 +1343,7 @@ def _apply_pending_task_restore():
         return False
 
     params = payload["params"]
+    st.session_state["task_reuse_from_task_id"] = payload["task_id"]
     video_terms = params.get("video_terms") or ""
     if isinstance(video_terms, list):
         video_terms = ", ".join(str(term) for term in video_terms)
@@ -1831,6 +1835,9 @@ def _render_generation_task_snapshot(task_id, task):
     if callable(render_material_results):
         render_material_results(task.get("material_provider_results"))
     progress = max(0, min(100, int(task.get("progress", 0) or 0)))
+    reused_stages = task.get("reused_stages") or []
+    if reused_stages:
+        st.caption(f"{tr('Reused Stages')}: {', '.join(reused_stages)}")
     if state == const.TASK_STATE_PROCESSING:
         st.info(tr("Generating Video"))
         if task.get("cancel_requested"):
@@ -5614,6 +5621,7 @@ def _render_generation_controls(
             st.stop()
 
         st.session_state["current_generation_task_id"] = task_id
+        st.session_state.pop("task_reuse_from_task_id", None)
         logger.info(f"WebUI generation task submitted: task_id={task_id}")
 
     _render_current_generation_task()
@@ -5643,6 +5651,7 @@ def _render_application():
     right_panel = panel[3]
 
     params = VideoParams(video_subject="")
+    params.reuse_from_task_id = st.session_state.get("task_reuse_from_task_id")
     params.match_materials_to_script = bool(
         st.session_state.get("match_materials_to_script", False)
     )

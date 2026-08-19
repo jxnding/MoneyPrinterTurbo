@@ -409,3 +409,27 @@ def test_cancelled_background_task_can_be_deleted(tmp_path):
     assert namespace["_delete_task"](task_id, str(task_path), const.TASK_STATE_CANCELLED)
     assert deleted == [task_id]
     assert not task_path.exists()
+
+
+def test_restore_creates_an_immutable_child_link_to_parent(tmp_path):
+    task_id = "58ab6349-653d-4295-878b-6ef321c05ace"
+    task_path = tmp_path / task_id
+    task_path.mkdir()
+    function_globals = load_task_restore_payload.__globals__
+    original_utils = function_globals["utils"]
+    original_loader = function_globals["_safe_load_task_script"]
+    function_globals["utils"] = SimpleNamespace(task_dir=lambda: str(tmp_path))
+    function_globals["_safe_load_task_script"] = lambda _task_path: {
+        "script": "A reusable script",
+        "search_terms": ["fresh terms"],
+        "params": {"video_subject": "Original task"},
+    }
+    try:
+        payload = load_task_restore_payload(task_id)
+    finally:
+        function_globals["utils"] = original_utils
+        function_globals["_safe_load_task_script"] = original_loader
+
+    assert payload["task_id"] == task_id
+    assert payload["params"]["reuse_from_task_id"] == task_id
+    assert payload["params"]["video_script"] == "A reusable script"

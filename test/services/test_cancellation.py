@@ -1,10 +1,13 @@
 from datetime import datetime
+from pathlib import Path
+import tempfile
 
 import pytest
 
 from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.models import const
 from app.services import cancellation
+from app.services import task_artifacts
 from app.services import state as sm
 from app.services import task as task_service
 from app.services import video
@@ -106,6 +109,50 @@ def test_moviepy_logger_accepts_proglog_old_value_and_observes_stop():
         logger.bars_callback("frame_index", "index", 2, 1)
 
     assert error.value.stage == "moviepy:frame_index:index"
+
+
+def test_cancel_cleanup_preserves_completed_manifest_stage():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        tasks_root = Path(temp_dir) / "tasks"
+
+        def task_dir(task_id=""):
+            target = tasks_root / str(task_id) if task_id else tasks_root
+            target.mkdir(parents=True, exist_ok=True)
+            return str(target)
+
+        with (
+            pytest.MonkeyPatch.context() as monkeypatch,
+        ):
+            monkeypatch.setattr(task_service.utils, "task_dir", task_dir)
+            monkeypatch.setattr(task_artifacts.utils, "task_dir", task_dir)
+            completed = Path(task_dir("cancel")) / "combined-1.mp4"
+            completed.write_bytes(b"complete")
+            partial = Path(task_dir("cancel")) / "final-1.mp4"
+            partial.write_bytes(b"partial")
+            task_artifacts.record_stage(
+                "cancel", "combined_video_1", "fingerprint", [completed]
+            )
+
+            task_service._cleanup_cancelled_artifacts("cancel", {})
+
+        assert completed.exists()
+        assert not partial.exists()
+
+
+def test_progress_updates_preserve_lineage_and_provider_outcomes():
+    sm.state.update_task(
+        "observable",
+        parent_task_id="parent",
+        reused_stages=["narration"],
+        material_provider_results=[{"provider": "pexels", "status": "empty"}],
+    )
+
+    sm.state.update_task("observable", progress=50)
+
+    task = sm.state.get_task("observable")
+    assert task["parent_task_id"] == "parent"
+    assert task["reused_stages"] == ["narration"]
+    assert task["material_provider_results"][0]["status"] == "empty"
 
 
 def test_queued_cancel_is_tombstoned_without_blocking_dequeue():

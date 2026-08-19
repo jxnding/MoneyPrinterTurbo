@@ -220,7 +220,16 @@ class MemoryState(BaseState):
                 return
             preserved = {
                 key: existing[key]
-                for key in ("model_identity", "model_usage")
+                for key in (
+                    "model_identity",
+                    "model_usage",
+                    "parent_task_id",
+                    "reused_stages",
+                    "material_provider_results",
+                    "loomloom_run_id",
+                    "loomloom_listing_version_id",
+                    "cancel_warning",
+                )
                 if existing is not None and key in existing and key not in kwargs
             }
             replacement = {

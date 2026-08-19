@@ -473,6 +473,45 @@ class TestCli(unittest.TestCase):
             )
         self.assertEqual(cm.exception.code, 2)
 
+    def test_reuse_parent_task_id_is_forwarded_and_uuid_validated(self):
+        parent_task_id = "58ab6349-653d-4295-878b-6ef321c05ace"
+        args = cli.parse_args(
+            [
+                "--video-subject",
+                "test",
+                "--reuse-from-task-id",
+                parent_task_id,
+            ]
+        )
+
+        self.assertEqual(
+            cli.build_video_params(args).reuse_from_task_id,
+            parent_task_id,
+        )
+        with self.assertRaises(SystemExit) as cm:
+            cli.parse_args(
+                [
+                    "--video-subject",
+                    "test",
+                    "--reuse-from-task-id",
+                    "../../escape",
+                ]
+            )
+        self.assertEqual(cm.exception.code, 2)
+
+        with self.assertRaises(SystemExit) as cm:
+            cli.parse_args(
+                [
+                    "--video-subject",
+                    "test",
+                    "--task-id",
+                    parent_task_id,
+                    "--reuse-from-task-id",
+                    parent_task_id,
+                ]
+            )
+        self.assertEqual(cm.exception.code, 2)
+
     def test_prepare_cli_files_accepts_relative_and_absolute_materials(self):
         with (
             tempfile.TemporaryDirectory() as source_dir,

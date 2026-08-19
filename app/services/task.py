@@ -1,6 +1,7 @@
 import math
 import os
 import re
+import shutil
 import socket
 import threading
 import time
@@ -23,6 +24,7 @@ from app.services import (
     material,
     sonilo,
     subtitle,
+    subtitle_timing,
     task_artifacts,
     twelvelabs,
     video,
@@ -36,6 +38,7 @@ from app.services.model_provenance import (
     normalize_model_identity,
     normalize_tts_settings,
     resolve_effective_model,
+    resolve_effective_tts,
     resolve_tts_identity,
     runtime_config_for_model_identity,
     sanitize_model_usage,
@@ -109,6 +112,8 @@ def _cleanup_cancelled_artifacts(task_id: str, task: dict | None) -> None:
         for item in (task or {}).get(field) or []:
             if isinstance(item, str):
                 preserved.add(os.path.realpath(item))
+    for item in task_artifacts.completed_artifact_files(task_id):
+        preserved.add(os.path.realpath(item))
     for root, _dirs, files in os.walk(task_dir):
         for name in files:
             if not (
@@ -143,6 +148,194 @@ def _mark_task_cancelled(task_id: str, stage: str = "", reason: str = "") -> dic
         task = sm.state.get_task(task_id)
     _cleanup_cancelled_artifacts(task_id, task)
     return task
+
+
+def _effective_tts_context(
+    params: VideoParams,
+) -> tuple[dict[str, str], dict[str, object]]:
+    """Return the public synthesis identity/settings actually used by TTS.
+
+    Queue-time values are authoritative when present. Older direct callers and
+    historical tasks fall back to a fresh public runtime snapshot so their
+    fingerprint still describes the synthesis call they are about to make.
+    """
+    voice_name = str(getattr(params, "voice_name", "") or "")
+    voice_rate = float(getattr(params, "voice_rate", 1.0) or 1.0)
+    frozen_identity = normalize_model_identity(
+        getattr(params, "frozen_tts_identity", None)
+    )
+    frozen_settings = normalize_tts_settings(
+        getattr(params, "frozen_tts_settings", None)
+    )
+
+    if frozen_identity is None and frozen_settings is None:
+        identity, settings = resolve_effective_tts(
+            voice_name,
+            voice_rate=voice_rate,
+            voice_volume=getattr(params, "voice_volume", 1.0),
+        )
+        return identity, dict(settings)
+
+    settings: dict[str, object] = dict(frozen_settings or {})
+    effective_voice_name = str(settings.get("voice_name") or voice_name)
+    identity = frozen_identity or resolve_tts_identity(effective_voice_name)
+    if frozen_identity is None and settings.get("model"):
+        identity = {**identity, "model": str(settings["model"])}
+
+    # Keep the identity, fingerprint, and actual provider call on one canonical
+    # queue-time model even if a malformed internal payload disagrees.
+    settings["voice_name"] = effective_voice_name
+    settings["voice_rate"] = float(settings.get("voice_rate", voice_rate) or 1.0)
+    settings["model"] = identity["model"]
+    return identity, settings
+
+
+def _narration_fingerprint(
+    params: VideoParams, video_script: str
+) -> tuple[str, dict[str, str]]:
+    identity, effective_settings = _effective_tts_context(params)
+    synthesis_settings = {
+        key: value
+        for key, value in effective_settings.items()
+        if key not in {"voice_name", "voice_rate", "model"}
+    }
+    signature = task_artifacts.stage_fingerprint(
+        "narration",
+        {
+            "script": str(video_script or "").strip(),
+            "voice_name": str(effective_settings.get("voice_name") or ""),
+            "voice_rate": float(effective_settings.get("voice_rate", 1.0) or 1.0),
+            "tts_provider": identity["provider"],
+            "tts_model": identity["model"],
+            "synthesis_settings": synthesis_settings,
+        },
+        version=1,
+    )
+    return signature, identity
+
+
+def _subtitle_fingerprint(
+    params: VideoParams,
+    video_script: str,
+    narration_fingerprint: str,
+) -> str:
+    return task_artifacts.stage_fingerprint(
+        "subtitles",
+        {
+            "script": str(video_script or "").strip(),
+            "narration": narration_fingerprint,
+            "provider": str(config.app.get("subtitle_provider", "edge") or "").lower(),
+        },
+        version=1,
+    )
+
+
+def _materials_fingerprint(
+    params: VideoParams,
+    video_terms,
+    audio_duration: float,
+    loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
+) -> str:
+    concat_mode = getattr(params.video_concat_mode, "value", params.video_concat_mode)
+    aspect = getattr(params.video_aspect, "value", params.video_aspect)
+    source = str(params.video_source or "")
+    source_identity: dict[str, object] = {}
+    if source == "local":
+        local_files = []
+        for item in params.video_materials or []:
+            candidate = path.realpath(str(getattr(item, "url", "") or ""))
+            if path.isfile(candidate):
+                local_files.append(
+                    {
+                        "sha256": task_artifacts.file_sha256(candidate),
+                        "size": os.path.getsize(candidate),
+                    }
+                )
+            else:
+                local_files.append({"missing": True, "name": path.basename(candidate)})
+        source_identity["local_files"] = local_files
+    elif source == "loomloom":
+        if loomloom_video_request is None:
+            source_identity["confirmed_request"] = False
+        else:
+            source_identity.update(
+                {
+                    "confirmed_request": True,
+                    "market_listing_id": str(
+                        loomloom_video_request.settings.market_listing_id or ""
+                    ),
+                    "listing_version_id": str(
+                        loomloom_video_request.listing_version_id or ""
+                    ),
+                    # The request UUID and credentials are intentionally omitted.
+                    # Equivalent newly confirmed batches may safely reuse output.
+                    "input_rows": [
+                        dict(sorted(row.items()))
+                        for row in loomloom_video_request.batch.input_rows
+                    ],
+                }
+            )
+    return task_artifacts.stage_fingerprint(
+        "materials",
+        {
+            "terms": list(video_terms or []),
+            "video_source": source,
+            "source_identity": source_identity,
+            "material_provider_mode": str(
+                getattr(params, "material_provider_mode", "locked") or "locked"
+            ),
+            "material_providers": list(
+                getattr(params, "material_providers", None) or []
+            ),
+            "aspect": str(aspect or ""),
+            "concat_mode": str(concat_mode or ""),
+            "clip_duration": int(params.video_clip_duration),
+            "match_script_order": bool(params.match_materials_to_script),
+            "required_duration": round(float(audio_duration) * int(params.video_count), 3),
+        },
+        version=1,
+    )
+
+
+def _record_reuse_observability(task_id: str, parent_task_id: str | None) -> list[str]:
+    reused = task_artifacts.reused_stages(task_id)
+    fields = {
+        "parent_task_id": str(parent_task_id or "") or None,
+        "reused_stages": reused,
+    }
+    try:
+        sm.state.patch_task(task_id, **fields)
+    except Exception as exc:
+        logger.warning(f"failed to update reuse task state: task_id={task_id}, error={exc}")
+    task_artifacts.patch_script_data(task_id, **fields)
+    return reused
+
+
+def _localize_material_artifacts(task_id: str, video_paths: list[str]) -> list[str]:
+    """Place immutable material files under the task so lineage survives cache cleanup."""
+    task_root = path.realpath(utils.task_dir(task_id))
+    materials_root = path.join(task_root, "materials")
+    os.makedirs(materials_root, exist_ok=True)
+    localized: list[str] = []
+    for index, source_path in enumerate(video_paths, start=1):
+        source = path.realpath(str(source_path))
+        if not path.isfile(source) or os.path.getsize(source) <= 0:
+            continue
+        try:
+            if path.commonpath([task_root, source]) == task_root:
+                localized.append(source)
+                continue
+        except ValueError:
+            pass
+        extension = path.splitext(source)[1].lower() or ".mp4"
+        target = path.join(materials_root, f"material-{index}{extension}")
+        if not path.exists(target):
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+        localized.append(target)
+    return localized
 
 
 def _get_video_music_prompt(params: VideoParams) -> str:
@@ -335,6 +528,13 @@ def _mark_task_failed(
     for key in ("model_identity", "model_usage"):
         if existing_task and key in existing_task and key not in failure_details:
             failure_details[key] = existing_task[key]
+    artifact_manifest = task_artifacts.load_artifact_manifest(task_id) or {}
+    failure_details.setdefault(
+        "parent_task_id", artifact_manifest.get("parent_task_id")
+    )
+    failure_details.setdefault(
+        "reused_stages", task_artifacts.reused_stages(task_id)
+    )
     failure.update(failure_details)
     sm.state.update_task(
         task_id,
@@ -462,6 +662,8 @@ def save_script_data(
         "params": params,
         "model_usage": sanitize_model_usage(model_usage),
         "model_identity": normalize_model_identity(model_identity),
+        "parent_task_id": getattr(params, "reuse_from_task_id", None),
+        "reused_stages": task_artifacts.reused_stages(task_id),
     }
     task_artifacts.write_script_data(task_id, script_data)
 
@@ -565,6 +767,43 @@ def _resolve_reusable_voice_preview(
     return preview_file, math.ceil(duration), sub_maker
 
 
+def _publish_narration_stage(
+    task_id: str,
+    params: VideoParams,
+    video_script: str,
+    audio_file: str,
+    audio_duration: float,
+    sub_maker,
+) -> None:
+    """Persist audio plus a portable timing sidecar after successful synthesis."""
+    fingerprint, identity = _narration_fingerprint(params, video_script)
+    timing_file = path.join(utils.task_dir(task_id), "narration-cues.json")
+    tokens = subtitle_timing.tokens_from_sub_maker(sub_maker)
+    files = [audio_file]
+    if tokens and subtitle_timing.write_timing_file(timing_file, tokens):
+        files.append(timing_file)
+    try:
+        task_artifacts.record_stage(
+            task_id,
+            "narration",
+            fingerprint,
+            files,
+            metadata={
+                "duration": float(audio_duration),
+                "provider": identity["provider"],
+                "model": identity["model"],
+                "has_timing": bool(tokens),
+            },
+            parent_task_id=getattr(params, "reuse_from_task_id", None),
+        )
+    except ValueError as exc:
+        # Artifact reuse is an optimization; a server-side custom path or a disk
+        # issue must not turn an otherwise valid narration into a failed task.
+        logger.warning(
+            f"narration artifact was not cached: task_id={task_id}, error={exc}"
+        )
+
+
 def generate_audio(task_id, params, video_script, voice_preview=None, usage=None):
     """
     Generate audio for the video script.
@@ -593,7 +832,64 @@ def generate_audio(task_id, params, video_script, voice_preview=None, usage=None
         return None, None, None
 
     if not custom_audio_file:
-        identity = resolve_tts_identity(params.voice_name)
+        identity, effective_tts_settings = _effective_tts_context(params)
+        narration_fingerprint, _ = _narration_fingerprint(params, video_script)
+        parent_task_id = getattr(params, "reuse_from_task_id", None)
+        parent_manifest = (
+            task_artifacts.load_artifact_manifest(parent_task_id)
+            if parent_task_id
+            else None
+        )
+        parent_narration = ((parent_manifest or {}).get("stages") or {}).get(
+            "narration", {}
+        )
+        subtitle_enabled = bool(getattr(params, "subtitle_enabled", False))
+        has_required_timing = bool(
+            (parent_narration.get("metadata") or {}).get("has_timing")
+        )
+        reused = None
+        if not subtitle_enabled or has_required_timing:
+            reused = task_artifacts.reuse_stage(
+                parent_task_id=parent_task_id or "",
+                task_id=task_id,
+                stage="narration",
+                fingerprint=narration_fingerprint,
+            )
+        if reused:
+            files_by_name = {
+                path.basename(file_path): file_path for file_path in reused["files"]
+            }
+            audio_file = files_by_name.get("audio.mp3")
+            timing_file = files_by_name.get("narration-cues.json")
+            duration = reused["metadata"].get("duration")
+            tokens = (
+                subtitle_timing.load_timing_file(timing_file) if timing_file else []
+            )
+            sub_maker = subtitle_timing.sub_maker_from_tokens(tokens)
+            if (
+                audio_file
+                and path.isfile(audio_file)
+                and isinstance(duration, (int, float))
+                and math.isfinite(float(duration))
+                and float(duration) > 0
+                and (sub_maker is not None or not subtitle_enabled)
+            ):
+                logger.info(
+                    f"reusing narration artifacts: task_id={task_id}, "
+                    f"parent_task_id={parent_task_id}"
+                )
+                reuse_identity = reused.get("metadata") or identity
+                add_model_usage(
+                    usage,
+                    stage="tts",
+                    provider=str(reuse_identity.get("provider") or identity["provider"]),
+                    model=str(reuse_identity.get("model") or identity["model"]),
+                    used=False,
+                )
+                _record_reuse_observability(task_id, parent_task_id)
+                return audio_file, math.ceil(float(duration)), sub_maker
+            task_artifacts.discard_stage(task_id, "narration", delete_files=True)
+
         reusable_preview = _resolve_reusable_voice_preview(
             task_id,
             params,
@@ -607,6 +903,14 @@ def generate_audio(task_id, params, video_script, voice_preview=None, usage=None
                 provider=identity["provider"],
                 model=identity["model"],
                 used=False,
+            )
+            _publish_narration_stage(
+                task_id,
+                params,
+                video_script,
+                reusable_preview[0],
+                reusable_preview[1],
+                reusable_preview[2],
             )
             return reusable_preview
 
@@ -624,9 +928,7 @@ def generate_audio(task_id, params, video_script, voice_preview=None, usage=None
             voice_name=voice.parse_voice_name(params.voice_name),
             voice_rate=params.voice_rate,
             voice_file=audio_file,
-            tts_settings=normalize_tts_settings(
-                getattr(params, "frozen_tts_settings", None)
-            ),
+            tts_settings=effective_tts_settings,
         )
         if sub_maker is None:
             _mark_task_failed(
@@ -639,6 +941,14 @@ def generate_audio(task_id, params, video_script, voice_preview=None, usage=None
         if audio_duration == 0:
             _mark_task_failed(task_id, "audio", "generated audio duration is zero")
             return None, None, None
+        _publish_narration_stage(
+            task_id,
+            params,
+            video_script,
+            audio_file,
+            audio_duration,
+            sub_maker,
+        )
         return audio_file, audio_duration, sub_maker
     else:
         add_model_usage(
@@ -675,6 +985,35 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
     subtitle_path = path.join(utils.task_dir(task_id), "subtitle.srt")
     subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
     logger.info(f"\n\n## generating subtitle, provider: {subtitle_provider}")
+
+    narration_fingerprint, _ = _narration_fingerprint(params, video_script)
+    subtitle_fingerprint = _subtitle_fingerprint(
+        params, video_script, narration_fingerprint
+    )
+    parent_task_id = getattr(params, "reuse_from_task_id", None)
+    reused = task_artifacts.reuse_stage(
+        parent_task_id=parent_task_id or "",
+        task_id=task_id,
+        stage="subtitles",
+        fingerprint=subtitle_fingerprint,
+    )
+    if reused:
+        cached_subtitle = next(
+            (
+                file_path
+                for file_path in reused["files"]
+                if path.basename(file_path) == "subtitle.srt"
+            ),
+            "",
+        )
+        if cached_subtitle and subtitle.file_to_subtitles(cached_subtitle):
+            logger.info(
+                f"reusing subtitle artifact: task_id={task_id}, "
+                f"parent_task_id={parent_task_id}"
+            )
+            _record_reuse_observability(task_id, parent_task_id)
+            return cached_subtitle
+        task_artifacts.discard_stage(task_id, "subtitles", delete_files=True)
 
     if not subtitle_provider:
         logger.info("subtitle provider is empty, skip subtitle generation")
@@ -714,6 +1053,18 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
     if not subtitle_lines:
         logger.warning(f"subtitle file is invalid: {subtitle_path}")
         return ""
+
+    try:
+        task_artifacts.record_stage(
+            task_id,
+            "subtitles",
+            subtitle_fingerprint,
+            [subtitle_path],
+            metadata={"provider": subtitle_provider},
+            parent_task_id=parent_task_id,
+        )
+    except ValueError as exc:
+        logger.warning(f"subtitle artifact was not cached: task_id={task_id}, error={exc}")
 
     return subtitle_path
 
@@ -842,6 +1193,66 @@ def get_video_materials(
         return downloaded_videos
 
 
+def prepare_video_materials(
+    task_id: str,
+    params: VideoParams,
+    video_terms,
+    audio_duration: float,
+    loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
+) -> list[str] | None:
+    """Reuse or produce the immutable material set for this child task."""
+    fingerprint = _materials_fingerprint(
+        params,
+        video_terms,
+        audio_duration,
+        loomloom_video_request=loomloom_video_request,
+    )
+    parent_task_id = getattr(params, "reuse_from_task_id", None)
+    reused = task_artifacts.reuse_stage(
+        parent_task_id=parent_task_id or "",
+        task_id=task_id,
+        stage="materials",
+        fingerprint=fingerprint,
+    )
+    if reused and reused["files"]:
+        logger.info(
+            f"reusing material artifacts: task_id={task_id}, "
+            f"parent_task_id={parent_task_id}, count={len(reused['files'])}"
+        )
+        _record_reuse_observability(task_id, parent_task_id)
+        return list(reused["files"])
+
+    downloaded = get_video_materials(
+        task_id,
+        params,
+        video_terms,
+        audio_duration,
+        loomloom_video_request=loomloom_video_request,
+    )
+    if not downloaded:
+        return None
+    localized = _localize_material_artifacts(task_id, list(downloaded))
+    result = localized if len(localized) == len(downloaded) else list(downloaded)
+    if len(localized) == len(downloaded):
+        try:
+            task_artifacts.record_stage(
+                task_id,
+                "materials",
+                fingerprint,
+                localized,
+                metadata={
+                    "count": len(localized),
+                    "source": str(params.video_source or ""),
+                },
+                parent_task_id=parent_task_id,
+            )
+        except ValueError as exc:
+            logger.warning(
+                f"material artifacts were not cached: task_id={task_id}, error={exc}"
+            )
+    return result
+
+
 def _record_loomloom_run_reference(
     *, task_id: str, run_id: str, listing_version_id: str
 ) -> bool | None:
@@ -885,6 +1296,140 @@ def _record_loomloom_run_reference(
     return None
 
 
+def _combined_video_fingerprint(
+    params: VideoParams,
+    downloaded_videos: list[str],
+    audio_duration: float,
+    index: int,
+) -> str:
+    if params.match_materials_to_script:
+        effective_concat_mode = VideoConcatMode.sequential.value
+    elif int(params.video_count) == 1:
+        effective_concat_mode = str(
+            getattr(params.video_concat_mode, "value", params.video_concat_mode)
+        )
+    else:
+        effective_concat_mode = VideoConcatMode.random.value
+    material_digests = [
+        task_artifacts.file_sha256(video_path)
+        for video_path in downloaded_videos
+        if path.isfile(video_path)
+    ]
+    return task_artifacts.stage_fingerprint(
+        f"combined_video_{index}",
+        {
+            "materials": material_digests,
+            "audio_duration": round(float(audio_duration), 3),
+            "aspect": str(getattr(params.video_aspect, "value", params.video_aspect)),
+            "concat_mode": effective_concat_mode,
+            "transition": str(
+                getattr(params.video_transition_mode, "value", params.video_transition_mode)
+            ),
+            "clip_duration": int(params.video_clip_duration),
+            "clip_speed": float(params.video_clip_speed or 1.0),
+            "match_script_order": bool(params.match_materials_to_script),
+            "output_index": int(index),
+            "video_count": int(params.video_count),
+        },
+        version=1,
+    )
+
+
+def _generated_bgm_fingerprint(
+    params: VideoParams,
+    combined_video_path: str,
+    audio_duration: float,
+    index: int,
+) -> str | None:
+    # A mocked or failed combine may not leave an artifact. BGM generation must
+    # retain its historical behavior in that case; it simply cannot be reused.
+    if not path.isfile(combined_video_path) or os.path.getsize(combined_video_path) <= 0:
+        return None
+    return task_artifacts.stage_fingerprint(
+        f"generated_bgm_{index}",
+        {
+            "combined_video": task_artifacts.file_sha256(combined_video_path),
+            "provider": str(params.bgm_type or ""),
+            "prompt": _get_video_music_prompt(params),
+            "duration": round(float(audio_duration), 3),
+            "output_index": int(index),
+        },
+        version=1,
+    )
+
+
+def _selected_bgm_fingerprint(params: VideoParams, index: int) -> str:
+    requested_file = str(params.bgm_file or "")
+    requested_digest = ""
+    if requested_file:
+        resolved = video.get_bgm_file(
+            bgm_type=str(params.bgm_type or ""), bgm_file=requested_file
+        )
+        if resolved and path.isfile(resolved):
+            requested_digest = task_artifacts.file_sha256(resolved)
+    return task_artifacts.stage_fingerprint(
+        f"selected_bgm_{index}",
+        {
+            "bgm_type": str(params.bgm_type or ""),
+            "requested_file": requested_file,
+            "requested_digest": requested_digest,
+            "output_index": int(index),
+        },
+        version=1,
+    )
+
+
+def _prepare_selected_bgm(
+    task_id: str,
+    params: VideoParams,
+    index: int,
+    parent_task_id: str | None,
+) -> str:
+    """Freeze random/custom BGM selection so style-only children reuse it."""
+    fingerprint = _selected_bgm_fingerprint(params, index)
+    reused = task_artifacts.reuse_stage(
+        parent_task_id=parent_task_id or "",
+        task_id=task_id,
+        stage=f"selected_bgm_{index}",
+        fingerprint=fingerprint,
+    )
+    if reused:
+        _record_reuse_observability(task_id, parent_task_id)
+        return reused["files"][0]
+
+    selected = video.get_bgm_file(
+        bgm_type=str(params.bgm_type or ""),
+        bgm_file=str(params.bgm_file or ""),
+    )
+    if not selected or not path.isfile(selected) or os.path.getsize(selected) <= 0:
+        return ""
+    extension = path.splitext(selected)[1].lower() or ".mp3"
+    target = path.join(utils.task_dir(task_id), f"selected-bgm-{index}{extension}")
+    if not path.exists(target):
+        try:
+            os.link(selected, target)
+        except OSError:
+            shutil.copy2(selected, target)
+    try:
+        task_artifacts.record_stage(
+            task_id,
+            f"selected_bgm_{index}",
+            fingerprint,
+            [target],
+            metadata={
+                "source_type": str(params.bgm_type or ""),
+                "output_index": index,
+            },
+            parent_task_id=parent_task_id,
+        )
+    except ValueError as exc:
+        logger.warning(
+            f"selected BGM artifact was not cached: task_id={task_id}, "
+            f"index={index}, error={exc}"
+        )
+    return target
+
+
 def generate_final_videos(
     task_id, params, downloaded_videos, audio_file, subtitle_path, audio_duration
 ):
@@ -906,6 +1451,7 @@ def generate_final_videos(
     else:
         video_concat_mode = VideoConcatMode.random
     video_transition_mode = params.video_transition_mode
+    parent_task_id = getattr(params, "reuse_from_task_id", None)
 
     _progress = 50
     for i in range(params.video_count):
@@ -914,19 +1460,51 @@ def generate_final_videos(
         combined_video_path = path.join(
             utils.task_dir(task_id), f"combined-{index}.mp4"
         )
-        logger.info(f"\n\n## combining video: {index} => {combined_video_path}")
-        video.combine_videos(
-            combined_video_path=combined_video_path,
-            video_paths=downloaded_videos,
-            audio_file=audio_file,
-            video_aspect=params.video_aspect,
-            video_concat_mode=video_concat_mode,
-            video_transition_mode=video_transition_mode,
-            max_clip_duration=params.video_clip_duration,
-            threads=params.n_threads,
-            clip_speed=params.video_clip_speed,
-            task_id=task_id,
+        combined_fingerprint = _combined_video_fingerprint(
+            params, downloaded_videos, audio_duration, index
         )
+        reused_combined = task_artifacts.reuse_stage(
+            parent_task_id=parent_task_id or "",
+            task_id=task_id,
+            stage=f"combined_video_{index}",
+            fingerprint=combined_fingerprint,
+        )
+        if reused_combined:
+            combined_video_path = reused_combined["files"][0]
+            logger.info(
+                f"reusing combined video: task_id={task_id}, index={index}, "
+                f"parent_task_id={parent_task_id}"
+            )
+            _record_reuse_observability(task_id, parent_task_id)
+        else:
+            logger.info(f"\n\n## combining video: {index} => {combined_video_path}")
+            video.combine_videos(
+                combined_video_path=combined_video_path,
+                video_paths=downloaded_videos,
+                audio_file=audio_file,
+                video_aspect=params.video_aspect,
+                video_concat_mode=video_concat_mode,
+                video_transition_mode=video_transition_mode,
+                max_clip_duration=params.video_clip_duration,
+                threads=params.n_threads,
+                clip_speed=params.video_clip_speed,
+                task_id=task_id,
+            )
+            if path.isfile(combined_video_path) and os.path.getsize(combined_video_path) > 0:
+                try:
+                    task_artifacts.record_stage(
+                        task_id,
+                        f"combined_video_{index}",
+                        combined_fingerprint,
+                        [combined_video_path],
+                        metadata={"output_index": index},
+                        parent_task_id=parent_task_id,
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        f"combined video artifact was not cached: "
+                        f"task_id={task_id}, index={index}, error={exc}"
+                    )
         combined_video_paths.append(combined_video_path)
         sm.state.patch_task(
             task_id,
@@ -943,6 +1521,7 @@ def generate_final_videos(
         # 视频配乐模式先明确禁用默认 BGM 解析，避免旧任务残留的 bgm_file 被
         # 误用。只有音量大于 0 才生成代理并调用付费 API；0 音量统一跳过。
         bgm_file_override = "" if video_music_provider else None
+        bgm_file_override_should_loop = False
         if video_music_requested:
             _checkpoint(task_id, f"bgm:{index}:before")
             service = video_music_provider["service"]
@@ -952,15 +1531,65 @@ def generate_final_videos(
                 utils.task_dir(task_id),
                 (f"{params.bgm_type}-bgm-{index}{video_music_provider['suffix']}"),
             )
-            try:
-                service.generate_bgm(
-                    video_path=combined_video_path,
-                    output_path=generated_bgm_path,
-                    video_duration=audio_duration,
-                    prompt=_get_video_music_prompt(params),
+            bgm_fingerprint = _generated_bgm_fingerprint(
+                params, combined_video_path, audio_duration, index
+            )
+            reused_bgm = (
+                task_artifacts.reuse_stage(
+                    parent_task_id=parent_task_id or "",
+                    task_id=task_id,
+                    stage=f"generated_bgm_{index}",
+                    fingerprint=bgm_fingerprint,
                 )
-                bgm_file_override = generated_bgm_path
-                completed_bgm_paths.append(generated_bgm_path)
+                if bgm_fingerprint
+                else None
+            )
+            if reused_bgm:
+                bgm_file_override = reused_bgm["files"][0]
+                logger.info(
+                    f"reusing generated BGM: task_id={task_id}, index={index}, "
+                    f"parent_task_id={parent_task_id}"
+                )
+                _record_reuse_observability(task_id, parent_task_id)
+            else:
+                try:
+                    service.generate_bgm(
+                        video_path=combined_video_path,
+                        output_path=generated_bgm_path,
+                        video_duration=audio_duration,
+                        prompt=_get_video_music_prompt(params),
+                    )
+                    bgm_file_override = generated_bgm_path
+                    try:
+                        if not bgm_fingerprint:
+                            raise ValueError("combined video is unavailable for fingerprinting")
+                        task_artifacts.record_stage(
+                            task_id,
+                            f"generated_bgm_{index}",
+                            bgm_fingerprint,
+                            [generated_bgm_path],
+                            metadata={
+                                "provider": str(params.bgm_type or ""),
+                                "output_index": index,
+                            },
+                            parent_task_id=parent_task_id,
+                        )
+                    except ValueError as artifact_error:
+                        logger.warning(
+                            f"generated BGM artifact was not cached: "
+                            f"task_id={task_id}, index={index}, error={artifact_error}"
+                        )
+                except video_music_provider["error_type"] as exc:
+                    # 视频、旁白和字幕都已生成时，第三方配乐临时失败不应浪费整条
+                    # 任务。当前视频明确禁用 BGM，并把降级结果返回 WebUI 提醒用户。
+                    logger.warning(
+                        f"{display_name} BGM generation failed: task_id={task_id}, "
+                        f"video_index={index}, error={exc}"
+                    )
+                    bgm_file_override = ""
+                    warnings.append({"code": warning_code, "video_index": index})
+            if bgm_file_override:
+                completed_bgm_paths.append(bgm_file_override)
                 sm.state.patch_task(
                     task_id,
                     bgm_files=list(completed_bgm_paths),
@@ -968,16 +1597,14 @@ def generate_final_videos(
                         combined_video_paths + completed_bgm_paths
                     ),
                 )
-                _checkpoint(task_id, f"bgm:{index}:after")
-            except video_music_provider["error_type"] as exc:
-                # 视频、旁白和字幕都已生成时，第三方配乐临时失败不应浪费整条
-                # 任务。当前视频明确禁用 BGM，并把降级结果返回 WebUI 提醒用户。
-                logger.warning(
-                    f"{display_name} BGM generation failed: task_id={task_id}, "
-                    f"video_index={index}, error={exc}"
-                )
-                bgm_file_override = ""
-                warnings.append({"code": warning_code, "video_index": index})
+            _checkpoint(task_id, f"bgm:{index}:after")
+        elif bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume):
+            # Resolve the random/custom choice once and make it an immutable
+            # task artifact. It still loops like the legacy in-render path.
+            bgm_file_override = _prepare_selected_bgm(
+                task_id, params, index, parent_task_id
+            )
+            bgm_file_override_should_loop = True
 
         logger.info(f"\n\n## generating video: {index} => {final_video_path}")
         _checkpoint(task_id, f"output:{index}:before")
@@ -989,6 +1616,7 @@ def generate_final_videos(
             params=params,
             bgm_file_override=bgm_file_override,
             task_id=task_id,
+            bgm_file_override_should_loop=bgm_file_override_should_loop,
         )
         final_video_paths.append(final_video_path)
         sm.state.patch_task(
@@ -1362,7 +1990,8 @@ def _run_pipeline(
 ):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
     _checkpoint(task_id, "pipeline:before")
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
+    parent_task_id = getattr(params, "reuse_from_task_id", None)
+    task_artifacts.initialize_artifact_manifest(task_id, parent_task_id)
     usage = []
     if app_config is None:
         app_config = config.snapshot_config_with_pending(config.app)
@@ -1386,10 +2015,14 @@ def _run_pipeline(
     # Capture provenance before any preflight can fail.  This also makes direct
     # task-manager calls behave like API/WebUI submissions, whose initial state
     # already contains the frozen identity.
-    sm.state.patch_task(
+    sm.state.update_task(
         task_id,
+        state=const.TASK_STATE_PROCESSING,
+        progress=5,
         model_identity=effective_model,
         model_usage=[],
+        parent_task_id=parent_task_id,
+        reused_stages=[],
     )
 
     # A stock-backed task that reaches the materials stage must validate every
@@ -1469,6 +2102,8 @@ def _run_pipeline(
             script=video_script,
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
+            parent_task_id=parent_task_id,
+            reused_stages=task_artifacts.reused_stages(task_id),
         )
         _checkpoint(task_id, "script:terminal")
         return {"script": video_script}
@@ -1507,6 +2142,8 @@ def _run_pipeline(
             terms=video_terms,
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
+            parent_task_id=parent_task_id,
+            reused_stages=task_artifacts.reused_stages(task_id),
         )
         _checkpoint(task_id, "terms:terminal")
         return {"script": video_script, "terms": video_terms}
@@ -1543,6 +2180,10 @@ def _run_pipeline(
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
 
     if stop_at == "audio":
+        lineage = {
+            "parent_task_id": parent_task_id,
+            "reused_stages": task_artifacts.reused_stages(task_id),
+        }
         sm.state.update_task(
             task_id,
             state=const.TASK_STATE_COMPLETE,
@@ -1550,6 +2191,7 @@ def _run_pipeline(
             audio_file=audio_file,
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
+            **lineage,
         )
         _checkpoint(task_id, "audio:terminal")
         return {"audio_file": audio_file, "audio_duration": audio_duration}
@@ -1562,6 +2204,10 @@ def _run_pipeline(
     _checkpoint(task_id, "subtitle:after")
 
     if stop_at == "subtitle":
+        lineage = {
+            "parent_task_id": parent_task_id,
+            "reused_stages": task_artifacts.reused_stages(task_id),
+        }
         sm.state.update_task(
             task_id,
             state=const.TASK_STATE_COMPLETE,
@@ -1569,6 +2215,7 @@ def _run_pipeline(
             subtitle_path=subtitle_path,
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
+            **lineage,
         )
         _checkpoint(task_id, "subtitle:terminal")
         return {"subtitle_path": subtitle_path}
@@ -1576,13 +2223,15 @@ def _run_pipeline(
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
 
     # 5. Get video materials
-    downloaded_videos = get_video_materials(
+    _checkpoint(task_id, "materials:before")
+    downloaded_videos = prepare_video_materials(
         task_id,
         params,
         video_terms,
         audio_duration,
         loomloom_video_request=loomloom_video_request,
     )
+    _checkpoint(task_id, "materials:after")
     if not downloaded_videos:
         return _mark_task_failed(
             task_id,
@@ -1591,6 +2240,10 @@ def _run_pipeline(
         )
 
     if stop_at == "materials":
+        lineage = {
+            "parent_task_id": parent_task_id,
+            "reused_stages": task_artifacts.reused_stages(task_id),
+        }
         sm.state.update_task(
             task_id,
             state=const.TASK_STATE_COMPLETE,
@@ -1598,6 +2251,7 @@ def _run_pipeline(
             materials=downloaded_videos,
             model_identity=effective_model,
             model_usage=sanitize_model_usage(usage),
+            **lineage,
         )
         _checkpoint(task_id, "materials:terminal")
         return {"materials": downloaded_videos}
@@ -1675,6 +2329,8 @@ def _run_pipeline(
         "warnings": generation_warnings or None,
         "model_identity": effective_model,
         "model_usage": sanitize_model_usage(usage),
+        "parent_task_id": parent_task_id,
+        "reused_stages": task_artifacts.reused_stages(task_id),
     }
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
@@ -1714,6 +2370,21 @@ def start(
     frozen_tts_settings=None,
 ):
     """执行任务流水线，并确保未预期异常也会转换成可查询的失败状态。"""
+    parent_task_id = getattr(params, "reuse_from_task_id", None)
+    if parent_task_id and str(parent_task_id) == str(task_id):
+        # Never write failure state or output files into the parent task. Normal
+        # API/WebUI submissions always allocate a fresh child UUID; this protects
+        # direct/legacy callers and custom CLI task IDs.
+        message = "task_id must differ from reuse_from_task_id"
+        logger.error(f"reject mutable parent regeneration: task_id={task_id}")
+        return {
+            "task_id": str(task_id),
+            "state": const.TASK_STATE_FAILED,
+            "failed_stage": "preflight",
+            "error": message,
+            "parent_task_id": str(parent_task_id),
+            "reused_stages": [],
+        }
     try:
         return _run_pipeline(
             task_id,

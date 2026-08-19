@@ -457,7 +457,23 @@ Output and exit status:
         default=None,
         help="custom UUID used for storage/tasks/<task-id>; generated automatically when omitted",
     )
+    execution_group.add_argument(
+        "--reuse-from-task-id",
+        type=_task_id,
+        default=None,
+        help=(
+            "existing parent task UUID whose checksum-valid matching stages may be "
+            "reused; the parent is never modified"
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if (
+        args.task_id
+        and args.reuse_from_task_id
+        and args.task_id == args.reuse_from_task_id
+    ):
+        parser.error("--task-id must differ from --reuse-from-task-id")
 
     if not args.video_subject.strip() and not args.video_script.strip():
         parser.error("one of --video-subject or --video-script is required")
@@ -572,6 +588,7 @@ def build_video_params(args: argparse.Namespace) -> VideoParams:
         "stroke_color",
         "stroke_width",
         "rounded_subtitle_background",
+        "reuse_from_task_id",
     ]
     for name in optional_arg_names:
         value = getattr(args, name)

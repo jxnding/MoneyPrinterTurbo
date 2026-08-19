@@ -93,6 +93,13 @@ class VideoParams(BaseModel):
     # files; local and LoomLoom are still distinct material backends.
     material_provider_mode: Optional[Literal["locked", "fallback", "fan_out"]] = None
     material_providers: Optional[List[Literal["pexels", "pixabay", "coverr"]]] = None
+    # Optional lineage for safe, checksum-validated reuse of completed stages.
+    # A parent task is never mutated; every regeneration writes a new task folder.
+    reuse_from_task_id: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+    )
     video_materials: Optional[List[MaterialInfo]] = (
         None  # Materials used to generate the video
     )
@@ -315,6 +322,7 @@ class TaskStatusData(BaseModel):
     # never cross the public status boundary.
     model_identity: Optional[dict[str, str]] = None
     model_usage: Optional[List[dict[str, Any]]] = None
+    material_provider_results: Optional[List[dict[str, Any]]] = None
     videos: Optional[List[str]] = None
     combined_videos: Optional[List[str]] = None
     failed_stage: Optional[str] = None
@@ -329,6 +337,8 @@ class TaskStatusData(BaseModel):
     ] = None
     cross_post_results: Optional[List[dict[str, Any]]] = None
     cross_post_error: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    reused_stages: Optional[List[str]] = None
 
 
 class TaskListData(BaseModel):

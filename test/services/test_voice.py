@@ -1134,6 +1134,26 @@ class TestVoiceService(unittest.TestCase):
         self.assertIn("أهلاً وسهلاً بك في المدرسة", sub_items[0])
         self.assertIn("شكراً لك", sub_items[-1])
 
+    def test_get_subtitle_word_timings_preserves_provider_cue_intervals(self):
+        sub_maker = SimpleNamespace(
+            cues=[
+                SimpleNamespace(
+                    content="One",
+                    start=timedelta(seconds=1),
+                    end=timedelta(seconds=1.4),
+                ),
+                SimpleNamespace(
+                    content=" two",
+                    start=timedelta(seconds=1.4),
+                    end=timedelta(seconds=2.1),
+                ),
+            ]
+        )
+        timings = vs.get_subtitle_word_timings(sub_maker, "One two")
+        self.assertEqual(len(timings), 1)
+        self.assertEqual(timings[0][0], (1.0, 1.4, "One"))
+        self.assertEqual(timings[0][1], (1.4, 2.1, "two"))
+
     def test_create_subtitle_ignores_markdown_separator_lines(self):
         """
         用户手动脚本可能包含 `---` 这类 Markdown 分隔符。TTS 不会朗读

@@ -12,6 +12,118 @@ from app.services import subtitle
 
 
 class TestSubtitleService(unittest.TestCase):
+    def test_segment_subtitle_items_supports_words_characters_auto_and_bounds(self):
+        items = [
+            (1, "00:00:00,000 --> 00:00:04,000", "One two, three four!"),
+            (2, "00:00:04,000 --> 00:00:06,000", "春天来了。"),
+        ]
+
+        words = subtitle.segment_subtitle_items(items, mode="words", size=2)
+        self.assertEqual([item[2] for item in words[:2]], ["One two,", "three four!"])
+        self.assertEqual(words[0][1], "00:00:00,000 --> 00:00:02,000")
+        self.assertLessEqual(words[0][1].split(" --> ")[1], words[1][1].split(" --> ")[0])
+
+        chars = subtitle.segment_subtitle_items(items[1:2], mode="characters", size=2)
+        self.assertEqual([item[2] for item in chars], ["春天", "来了。"])
+        self.assertEqual(
+            [item[2] for item in subtitle.segment_subtitle_items(items[1:2], mode="auto", size=4)],
+            ["春天来了。"],
+        )
+        bounded = subtitle.segment_subtitle_items(items[:1], mode="words", size=999)
+        self.assertEqual(len(bounded), 1)
+
+    def test_auto_resolves_mode_per_cue_for_mixed_scripts(self):
+        items = [
+            (1, "00:00:00,000 --> 00:00:02,000", "One two three"),
+            (2, "00:00:02,000 --> 00:00:04,000", "春天来了"),
+        ]
+        result = subtitle.segment_subtitle_items(items, mode="auto", size=2)
+        self.assertEqual([item[2] for item in result], ["One two", "three", "春天", "来了"])
+
+    def test_character_mode_preserves_whitespace_rtl_punctuation_and_combining_marks(self):
+        text = "سَلَام  بالعالم!"
+        result = subtitle.segment_subtitle_items(
+            [(1, "00:00:01,000 --> 00:00:05,000", text)],
+            mode="characters",
+            size=3,
+        )
+        displayed = [item[2] for item in result]
+        self.assertEqual("".join(displayed).replace(" ", ""), text.replace(" ", ""))
+        self.assertIn("  ", "".join(displayed))
+        self.assertTrue(displayed[-1].endswith("!"))
+        self.assertEqual(displayed[0], "سَلَا")
+        previous_end = None
+        for _, timing, _ in result:
+            start, end = timing.split(" --> ")
+            self.assertLess(start, end)
+            if previous_end is not None:
+                self.assertGreaterEqual(start, previous_end)
+            previous_end = end
+
+    def test_character_mode_partitions_source_whitespace_between_small_chunks(self):
+        text = "A  B,C!"
+        result = subtitle.segment_subtitle_items(
+            [(1, "00:00:01,000 --> 00:00:05,000", text)],
+            mode="characters",
+            size=1,
+        )
+        self.assertEqual("".join(item[2] for item in result), text)
+        self.assertEqual([item[2] for item in result], ["A", "  B,", "C!"])
+
+    def test_character_density_attaches_punctuation_without_counting_emoji_as_punctuation(self):
+        items = [
+            (1, "00:00:00,000 --> 00:00:04,000", "你好，世界！"),
+            (2, "00:00:04,000 --> 00:00:06,000", "“好耶”🙂"),
+        ]
+
+        result = subtitle.segment_subtitle_items(items, mode="characters", size=2)
+
+        self.assertEqual(
+            [item[2] for item in result],
+            ["你好，", "世界！", "“好耶”", "🙂"],
+        )
+        self.assertTrue(all(not subtitle._is_punctuation_unit(item[2]) for item in result))
+
+    def test_segment_subtitle_items_preserves_rtl_and_prefers_word_timings(self):
+        items = [(1, "00:00:00,000 --> 00:00:04,000", "مرحبا بالعالم اليوم")]
+        timings = [[(0.0, 0.8, "مرحبا"), (0.8, 2.0, "بالعالم"), (2.0, 3.5, "اليوم")]]
+        result = subtitle.segment_subtitle_items(items, mode="words", size=2, word_timings=timings)
+        self.assertEqual([item[2] for item in result], ["مرحبا بالعالم", "اليوم"])
+        self.assertEqual(result[0][1], "00:00:00,000 --> 00:00:02,000")
+        self.assertEqual(result[1][1], "00:00:02,000 --> 00:00:03,500")
+
+    def test_provider_token_timing_maps_to_character_groups_when_available(self):
+        items = [(1, "00:00:00,000 --> 00:00:02,200", "春天来了。")]
+        timings = [[
+            (0.0, 0.5, "春"),
+            (0.5, 1.0, "天"),
+            (1.0, 1.5, "来"),
+            (1.5, 2.0, "了"),
+            (2.0, 2.2, "。"),
+        ]]
+        result = subtitle.segment_subtitle_items(
+            items, mode="characters", size=2, word_timings=timings
+        )
+        self.assertEqual(
+            [(item[1], item[2]) for item in result],
+            [
+                ("00:00:00,000 --> 00:00:01,000", "春天"),
+                ("00:00:01,000 --> 00:00:02,200", "来了。"),
+            ],
+        )
+
+    def test_segment_subtitle_file_round_trips_punctuation_and_long_script(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "subtitle.srt"
+            path.write_text(
+                "1\n00:00:01,000 --> 00:00:02,000\n" + "word " * 50 + "done!\n\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(subtitle.segment_subtitle_file(str(path), mode="words", size=4))
+            items = subtitle.file_to_subtitles(str(path))
+            self.assertTrue(items[-1][2].endswith("done!"))
+            self.assertTrue(all(" --> " in item[1] for item in items))
+
     def test_file_to_subtitles_returns_empty_for_missing_input(self):
         """空路径和不存在的文件都应安全返回空列表。"""
         self.assertEqual(subtitle.file_to_subtitles(""), [])
@@ -75,11 +187,13 @@ class TestSubtitleService(unittest.TestCase):
                 "WhisperModel",
                 _FakeWhisperModel,
             ):
-                subtitle.create("audio.mp3", str(subtitle_file))
+                timings = subtitle.create("audio.mp3", str(subtitle_file))
 
             items = subtitle.file_to_subtitles(str(subtitle_file))
 
         self.assertEqual([item[2] for item in items], ["Hello world", "Again"])
+        self.assertEqual(timings[0][0]["start"], 0.0)
+        self.assertEqual(timings[0][1]["end"], 0.9)
 
     def test_correct_ignores_markdown_separator_lines(self):
         """

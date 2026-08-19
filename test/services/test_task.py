@@ -898,6 +898,54 @@ class TestTaskService(unittest.TestCase):
             subtitle_file=subtitle_path, video_script="Hello world."
         )
 
+    def test_generate_subtitle_passes_provider_word_timings_to_density(self):
+        task_id = "test-provider-word-timings-density"
+        task_dir = utils.task_dir(task_id)
+        params = VideoParams(
+            video_subject="provider timing",
+            video_script="One two.",
+            subtitle_enabled=True,
+            subtitle_segment_mode="words",
+            subtitle_segment_size=1,
+        )
+
+        def fake_create_subtitle(*, subtitle_file, **_kwargs):
+            Path(subtitle_file).write_text(
+                "1\n00:00:00,000 --> 00:00:02,000\nOne two\n\n",
+                encoding="utf-8",
+            )
+            return [[(0.0, 0.4, "One"), (0.4, 1.2, "two")]]
+
+        try:
+            with (
+                patch.object(
+                    tm.config,
+                    "app",
+                    dict(tm.config.app, subtitle_provider="edge"),
+                ),
+                patch.object(tm.voice, "create_subtitle", side_effect=fake_create_subtitle),
+                patch.object(
+                    tm.subtitle,
+                    "segment_subtitle_file",
+                    wraps=tm.subtitle.segment_subtitle_file,
+                ) as segment,
+            ):
+                result = tm.generate_subtitle(
+                    task_id=task_id,
+                    params=params,
+                    video_script="One two.",
+                    sub_maker=object(),
+                    audio_file="audio.mp3",
+                )
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        self.assertTrue(result.endswith("subtitle.srt"))
+        self.assertEqual(
+            segment.call_args.kwargs["word_timings"],
+            [[(0.0, 0.4, "One"), (0.4, 1.2, "two")]],
+        )
+
     def test_generate_subtitle_skips_edge_provider_without_sub_maker(self):
         """
         Edge 字幕依赖 TTS 返回的 sub_maker 时间轴。

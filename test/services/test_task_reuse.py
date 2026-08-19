@@ -83,6 +83,41 @@ class TestTaskStageReuse(unittest.TestCase):
         self.assertIsNotNone(child_result[2])
         self.assertEqual(task_artifacts.reused_stages("child"), ["narration"])
 
+    def test_density_change_resegments_saved_cues_without_tts(self):
+        parent = VideoParams(
+            video_subject="parent",
+            voice_name="en-US-JennyNeural-Female",
+            subtitle_enabled=True,
+            subtitle_segment_mode="words",
+            subtitle_segment_size=2,
+        )
+        child = parent.model_copy(
+            update={"reuse_from_task_id": "parent", "subtitle_segment_size": 1}
+        )
+
+        with (
+            patch.object(task_service.voice, "tts", side_effect=self._fake_tts) as tts,
+            patch.object(task_service.voice, "get_audio_duration", return_value=2),
+            patch.object(task_service.config, "app", {"subtitle_provider": "edge"}),
+        ):
+            parent_audio, _, parent_cues = task_service.generate_audio(
+                "parent", parent, "hello world"
+            )
+            parent_subtitle = task_service.generate_subtitle(
+                "parent", parent, "hello world", parent_cues, parent_audio
+            )
+            child_audio, _, child_cues = task_service.generate_audio(
+                "child", child, "hello world"
+            )
+            child_subtitle = task_service.generate_subtitle(
+                "child", child, "hello world", child_cues, child_audio
+            )
+
+        self.assertEqual(tts.call_count, 1)
+        self.assertEqual(len(task_service.subtitle.file_to_subtitles(parent_subtitle)), 1)
+        self.assertEqual(len(task_service.subtitle.file_to_subtitles(child_subtitle)), 2)
+        self.assertEqual(task_artifacts.reused_stages("child"), ["narration"])
+
     def test_audio_only_request_remains_compatible_without_subtitle_field(self):
         params = AudioRequest(
             video_script="hello world",

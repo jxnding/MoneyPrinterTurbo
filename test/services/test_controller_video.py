@@ -132,6 +132,11 @@ class TestVideoControllerTasks(unittest.TestCase):
 
         with (
             patch.object(video_controller.utils, "get_uuid", return_value="task-123"),
+            patch.object(
+                video_controller,
+                "resolve_effective_model",
+                return_value={"provider": "moonshot", "model": "kimi-k3"},
+            ),
             patch.object(video_controller.sm.state, "update_task") as update_task,
             patch.object(video_controller.task_manager, "add_task") as add_task,
         ):
@@ -143,11 +148,19 @@ class TestVideoControllerTasks(unittest.TestCase):
         self.assertEqual(response["data"]["task_id"], "task-123")
         self.assertEqual(response["data"]["request_id"], "request-123")
         update_task.assert_called_once_with("task-123")
-        add_task.assert_called_once_with(
-            video_controller.tm.start,
-            task_id="task-123",
-            params=body,
-            stop_at="audio",
+        add_task.assert_called_once()
+        queued_kwargs = add_task.call_args.kwargs
+        self.assertIs(queued_kwargs.pop("params"), body)
+        self.assertEqual(
+            queued_kwargs,
+            {
+                "task_id": "task-123",
+                "stop_at": "audio",
+                "frozen_model_identity": {
+                    "provider": "moonshot",
+                    "model": "kimi-k3",
+                },
+            },
         )
 
     def test_create_task_removes_state_when_queue_is_full(self):

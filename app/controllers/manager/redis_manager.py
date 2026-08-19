@@ -38,7 +38,7 @@ class RedisTaskManager(TaskManager):
         task_kwargs = task.get("kwargs", {})
         task_with_serializable_params["kwargs"] = task_kwargs.copy()
 
-        if "params" in task_kwargs and isinstance(task_kwargs["params"], VideoParams):
+        if "params" in task_kwargs and hasattr(task_kwargs["params"], "model_dump"):
             task_with_serializable_params["kwargs"]["params"] = task_kwargs[
                 "params"
             ].model_dump(warnings=False)

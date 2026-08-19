@@ -832,6 +832,35 @@ class TestVoiceService(unittest.TestCase):
         self.assertIs(result, sentinel)
         implementation.assert_called_once_with("test", "narrator", 1.0, "voice.mp3", 1.0)
 
+    def test_minimax_dispatch_uses_frozen_model_and_waveform_settings(self):
+        sentinel = object()
+        frozen = {
+            "voice_name": "minimax:narrator",
+            "model": "speech-2.8-hd",
+            "voice_rate": 1.1,
+            "pitch": 2,
+            "sample_rate": 32000,
+        }
+        with patch.object(vs, "minimax_tts", return_value=sentinel) as implementation:
+            result = vs.tts(
+                "test",
+                "minimax:narrator",
+                1.0,
+                "voice.mp3",
+                tts_settings=frozen,
+            )
+
+        self.assertIs(result, sentinel)
+        implementation.assert_called_once_with(
+            "test",
+            "narrator",
+            1.1,
+            "voice.mp3",
+            1.0,
+            model_id="speech-2.8-hd",
+            settings=frozen,
+        )
+
     def test_chatterbox_voice_helpers(self):
         """is_chatterbox_voice / get_chatterbox_voices basics and normalisation."""
         self.assertTrue(vs.is_chatterbox_voice("chatterbox:default-Female"))

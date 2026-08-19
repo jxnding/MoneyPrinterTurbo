@@ -288,9 +288,38 @@ def test_submit_generation_copies_params_before_starting_worker():
         webui_task.submit_generation("copied-params-test", params, capture_logs=False)
 
     submitted_params = add_task.call_args.kwargs["params"]
-    assert submitted_params == params
     assert submitted_params is not params
+    assert params.frozen_tts_identity is None
+    assert params.frozen_tts_settings is None
+    assert submitted_params.model_copy(
+        update={"frozen_tts_identity": None, "frozen_tts_settings": None}
+    ) == params
     webui_task.sm.state.delete_task("copied-params-test")
+
+
+def test_queued_generation_keeps_submission_time_tts_model_after_config_drift():
+    task_id = "queued-frozen-tts"
+    params = VideoParams(
+        video_subject="queued TTS provenance",
+        voice_name="minimax:English_Grace-Female",
+    )
+    with (
+        patch.object(webui_task.config, "runtime_config_lock", return_value=nullcontext()),
+        patch.dict(
+            webui_task.config.minimax_tts,
+            {"model_id": "speech-2.8-hd", "pitch": 2},
+        ),
+        patch.object(webui_task._task_manager, "add_task") as add_task,
+    ):
+        webui_task.submit_generation(task_id, params, capture_logs=False)
+
+    queued_params = add_task.call_args.kwargs["params"]
+    assert queued_params.frozen_tts_identity == {
+        "provider": "minimax-tts",
+        "model": "speech-2.8-hd",
+    }
+    assert queued_params.frozen_tts_settings["pitch"] == 2
+    webui_task.sm.state.delete_task(task_id)
 
 
 def test_scheduling_failure_is_saved_as_terminal_task_state():

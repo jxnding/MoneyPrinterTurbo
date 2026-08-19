@@ -9,6 +9,11 @@ from app.models import const
 from app.models.schema import VideoParams
 from app.services import state as sm
 from app.services import task as tm
+from app.services.model_provenance import (
+    normalize_model_identity,
+    resolve_effective_tts,
+    resolve_effective_model,
+)
 from app.services.loomloom import LoomLoomConfirmedVideoRequest
 from app.utils.logging_utils import format_log_record
 
@@ -56,6 +61,9 @@ def _run_generation(
     capture_logs: bool,
     voice_preview: dict | None = None,
     loomloom_video_request: LoomLoomConfirmedVideoRequest | None = None,
+    frozen_model_identity: dict | None = None,
+    frozen_tts_identity: dict | None = None,
+    frozen_tts_settings: dict | None = None,
 ) -> dict:
     """
     在后台线程中执行现有视频流水线。
@@ -84,6 +92,11 @@ def _run_generation(
                 params=params,
                 voice_preview=voice_preview,
                 loomloom_video_request=loomloom_video_request,
+                frozen_model_identity=frozen_model_identity,
+                frozen_tts_identity=frozen_tts_identity
+                or getattr(params, "frozen_tts_identity", None),
+                frozen_tts_settings=frozen_tts_settings
+                or getattr(params, "frozen_tts_settings", None),
             )
     except Exception as exc:
         # tm.start 已负责把流水线异常转换成失败状态；这里额外保护日志 sink、
@@ -133,6 +146,24 @@ def submit_generation(
     浏览器刷新或 WebSocket 重连也不依赖旧页面内存中的占位符。
     """
     task_params = params.model_copy(deep=True)
+    # Freeze only the non-secret model identity needed by the worker. No config
+    # snapshot, credential, token, or URL is placed in the queue payload.
+    with config.runtime_config_lock():
+        frozen_model_identity = resolve_effective_model(
+            config.snapshot_config_with_pending(config.app)
+        )
+        frozen_tts_identity, frozen_tts_settings = resolve_effective_tts(
+            task_params.voice_name,
+            voice_rate=task_params.voice_rate,
+            voice_volume=task_params.voice_volume,
+        )
+    task_params = task_params.model_copy(
+        update={
+            "frozen_tts_identity": frozen_tts_identity,
+            "frozen_tts_settings": frozen_tts_settings,
+        },
+        deep=True,
+    )
     # 预览载荷只包含不可变音频路径、参数快照和只读字幕时间轴。复制外层字典，
     # 避免页面后续 rerun 替换缓存字段时影响已经提交到后台队列的任务。
     voice_preview_snapshot = dict(voice_preview) if voice_preview else None
@@ -144,6 +175,8 @@ def submit_generation(
         state=const.TASK_STATE_PROCESSING,
         progress=0,
         video_subject=task_params.video_subject or task_params.video_script or task_id,
+        model_identity=frozen_model_identity,
+        model_usage=[],
     )
     try:
         _task_manager.add_task(
@@ -153,6 +186,9 @@ def submit_generation(
             capture_logs=capture_logs,
             voice_preview=voice_preview_snapshot,
             loomloom_video_request=loomloom_request_snapshot,
+            frozen_model_identity=normalize_model_identity(frozen_model_identity),
+            frozen_tts_identity=frozen_tts_identity,
+            frozen_tts_settings=frozen_tts_settings,
         )
     except Exception as exc:
         # 调度失败与流水线失败一样必须成为可查询状态，避免任务管理器永久显示

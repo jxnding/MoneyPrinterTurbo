@@ -10,6 +10,7 @@ from openai.types.chat import ChatCompletion
 
 from app.config import config
 from app.models.llm_provider import DEFAULT_LLM_PROVIDER_ID, get_llm_provider
+from app.services.model_provenance import add_model_usage
 
 _max_retries = 5
 MIN_SCRIPT_PARAGRAPH_NUMBER = 1
@@ -139,7 +140,12 @@ def _extract_qwen_generation_text(response) -> str:
     return _normalize_text_response(text, "qwen")
 
 
-def _generate_response(prompt: str, app_config=None) -> str:
+def _generate_response(
+    prompt: str,
+    app_config=None,
+    usage: list[dict] | None = None,
+    usage_stage: str = "llm",
+) -> str:
     try:
         # WebUI 在视频生成期间允许用户准备下一条文案。调用方可以传入提交瞬间
         # 的配置快照，确保模型请求重试期间不会因为后台任务结束并应用新配置，
@@ -156,6 +162,12 @@ def _generate_response(prompt: str, app_config=None) -> str:
         api_key = runtime_app_config.get(provider.config_key("api_key"), "")
         configured_model = runtime_app_config.get(provider.config_key("model_name"), "")
         model_name = provider.resolve_model_name(configured_model)
+        add_model_usage(
+            usage,
+            stage=usage_stage,
+            provider=llm_provider,
+            model=model_name,
+        )
         if configured_model and model_name != configured_model:
             logger.warning(
                 f"{llm_provider} model '{configured_model}' is deprecated, "
@@ -507,6 +519,7 @@ def generate_script(
     video_script_prompt: str = "",
     custom_system_prompt: str = "",
     app_config=None,
+    usage: list[dict] | None = None,
 ) -> str:
     paragraph_number = _normalize_script_paragraph_number(paragraph_number)
     video_script_prompt = _limit_script_text(
@@ -552,9 +565,22 @@ def generate_script(
     for i in range(_max_retries):
         try:
             if app_config is None:
-                response = _generate_response(prompt=prompt)
+                if usage is None:
+                    response = _generate_response(prompt=prompt)
+                else:
+                    response = _generate_response(
+                        prompt=prompt, usage=usage, usage_stage="script"
+                    )
             else:
-                response = _generate_response(prompt=prompt, app_config=app_config)
+                if usage is None:
+                    response = _generate_response(prompt=prompt, app_config=app_config)
+                else:
+                    response = _generate_response(
+                        prompt=prompt,
+                        app_config=app_config,
+                        usage=usage,
+                        usage_stage="script",
+                    )
             if response:
                 final_script = format_response(response)
             else:
@@ -600,6 +626,7 @@ def generate_terms(
     amount: int = 5,
     match_script_order: bool = False,
     app_config=None,
+    usage: list[dict] | None = None,
 ) -> List[str]:
     if match_script_order:
         goal = (
@@ -663,9 +690,22 @@ Please note that you must use English for generating video search terms; Chinese
     for i in range(_max_retries):
         try:
             if app_config is None:
-                response = _generate_response(prompt)
+                if usage is None:
+                    response = _generate_response(prompt)
+                else:
+                    response = _generate_response(
+                        prompt, usage=usage, usage_stage="keywords"
+                    )
             else:
-                response = _generate_response(prompt, app_config=app_config)
+                if usage is None:
+                    response = _generate_response(prompt, app_config=app_config)
+                else:
+                    response = _generate_response(
+                        prompt,
+                        app_config=app_config,
+                        usage=usage,
+                        usage_stage="keywords",
+                    )
             if response.startswith("Error: "):
                 # generate_terms 的公开返回类型是 List[str]。如果把 Provider 的
                 # 错误文案原样返回，下游只做空值判断时会把非空字符串误认为成功，

@@ -51,6 +51,7 @@ from app.services import (
     voice,
     webui_task,
 )
+from app.services.model_provenance import resolve_effective_model, sanitize_model_usage
 from app.services import elevenlabs_music as elevenlabs_music_service
 from app.services import sonilo as sonilo_service
 from app.services import state as sm
@@ -879,6 +880,8 @@ def _scan_history_tasks(limit=30):
                     "task_path": task_path,
                     "video_file": video_file,
                     "source": "history",
+                    "model_identity": script_data.get("model_identity"),
+                    "model_usage": script_data.get("model_usage", []),
                 },
                 script_data,
             )
@@ -927,6 +930,10 @@ def _collect_task_summaries(limit=20):
                 "task_path": task_path,
                 "video_file": video_file,
                 "source": "runtime",
+                "model_usage": task.get("model_usage")
+                or history_task.get("model_usage", []),
+                "model_identity": task.get("model_identity")
+                or history_task.get("model_identity"),
                 "material_provider_results": task.get("material_provider_results")
                 or history_task.get("material_provider_results", []),
             },
@@ -957,6 +964,8 @@ def _collect_task_summaries(limit=20):
                 "task_path": task_path,
                 "video_file": history_task.get("video_file", ""),
                 "source": "active",
+                "model_identity": history_task.get("model_identity"),
+                "model_usage": history_task.get("model_usage", []),
                 "material_provider_results": history_task.get(
                     "material_provider_results", []
                 ),
@@ -1776,6 +1785,9 @@ def _render_generation_task_snapshot(task_id, task):
         return
 
     state = _normalize_task_state(task.get("state"))
+    render_model_details = globals().get("_render_task_model_details")
+    if callable(render_model_details):
+        render_model_details(task)
     render_material_results = globals().get("_render_material_provider_results")
     if callable(render_material_results):
         render_material_results(task.get("material_provider_results"))
@@ -1860,6 +1872,7 @@ def _render_generation_task_snapshot(task_id, task):
         )
 
     _render_generation_logs(task_id)
+
     if st.session_state.get("handled_generation_task_id") != task_id:
         # Fragment 可能重复渲染同一个完成任务。无论是否开启自动打开目录，
         # 每个任务都只处理一次完成事件，避免重复弹出资源管理器或重复写入日志。
@@ -1869,6 +1882,25 @@ def _render_generation_task_snapshot(task_id, task):
         logger.info(f"{tr('Video Generation Completed')}: task_id={task_id}")
 
 
+def _render_task_model_details(task):
+    """Show public model identity/usage without exposing runtime configuration."""
+    caption = getattr(st, "caption", None)
+    if not callable(caption):
+        return
+    identity = task.get("model_identity") or {}
+    if identity.get("provider") and identity.get("model"):
+        caption(
+            f"{tr('LLM Provider')} · {identity['provider']} · {identity['model']}"
+        )
+    usage = sanitize_model_usage(task.get("model_usage"))
+    if usage:
+        labels = []
+        for item in usage:
+            label = f"{item['stage']}: {item['provider']} · {item['model']}"
+            if not item.get("used", True):
+                label += f" ({tr('LLM Not Used')})"
+            labels.append(label)
+        caption(f"{tr('Model Usage')}: {'; '.join(labels)}")
 @st.fragment(run_every=webui_task.TASK_LOG_REFRESH_INTERVAL_SECONDS)
 def _render_running_generation_task(task_id):
     """只在任务运行期间轮询；结束后切回静态结果，停止不必要的定时刷新。"""
@@ -3270,6 +3302,13 @@ def _render_script_settings(panel, params):
     with panel:
         with st.container(border=True):
             st.write(tr("Video Script Settings"))
+            effective_model = resolve_effective_model(
+                config.snapshot_config_with_pending(config.app)
+            )
+            st.caption(
+                f"{tr('LLM Provider')} · {effective_model['provider']} · "
+                f"{effective_model['model']}"
+            )
             params.video_subject = st.text_area(
                 tr("Video Subject"),
                 placeholder=tr("Video Subject Placeholder"),

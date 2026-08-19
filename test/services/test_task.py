@@ -43,6 +43,100 @@ class TestTaskService(unittest.TestCase):
         with tm._cross_post_registry_lock:
             tm._cross_post_futures.clear()
 
+    def test_llm_stage_usage_is_persisted_when_script_generation_fails(self):
+        params = VideoParams(video_subject="usage failure", video_script="")
+        usage = []
+        def failed_script(**kwargs):
+            tm.add_model_usage(
+                kwargs["usage"], stage="script", provider="openai", model="frozen", used=True
+            )
+            return ""
+
+        with (
+            patch.object(tm.llm, "generate_script", side_effect=failed_script),
+            patch.object(tm.sm.state, "patch_task") as patch_task,
+            patch.object(tm, "_mark_task_failed"),
+        ):
+            result = tm.generate_script("usage-failure", params, usage=usage)
+
+        self.assertIsNone(result)
+        self.assertTrue(any(item["stage"] == "script" for item in usage))
+        patch_task.assert_called_with(
+            "usage-failure", model_usage=tm.sanitize_model_usage(usage)
+        )
+
+    def test_llm_stage_usage_is_persisted_when_request_raises(self):
+        params = VideoParams(video_subject="request failure", video_script="")
+        usage = []
+
+        def failed_request(**kwargs):
+            tm.add_model_usage(
+                kwargs["usage"],
+                stage="script",
+                provider="openai",
+                model="frozen",
+                used=True,
+            )
+            raise RuntimeError("request failed")
+
+        with (
+            patch.object(tm.llm, "generate_script", side_effect=failed_request),
+            patch.object(tm.sm.state, "patch_task") as patch_task,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "request failed"):
+                tm.generate_script("request-failure", params, usage=usage)
+
+        patch_task.assert_called_with(
+            "request-failure", model_usage=tm.sanitize_model_usage(usage)
+        )
+
+    def test_missing_llm_key_persists_attempted_identity(self):
+        task_id = "missing-key-usage"
+        params = VideoParams(video_subject="missing key", video_script="")
+        usage = []
+        tm.sm.state.update_task(task_id)
+        app_config = {
+            "llm_provider": "openai",
+            "openai_api_key": "",
+            "openai_model_name": "gpt-4o-mini",
+        }
+
+        with patch.object(tm, "_mark_task_failed"):
+            result = tm.generate_script(
+                task_id, params, app_config=app_config, usage=usage
+            )
+
+        self.assertTrue(result.startswith("Error: openai: api_key is not set"))
+        persisted = tm.sm.state.get_task(task_id)["model_usage"]
+        self.assertTrue(persisted)
+        self.assertTrue(all(item["provider"] == "openai" for item in persisted))
+        self.assertNotIn("api_key", str(persisted))
+
+    def test_audio_uses_frozen_tts_model_and_settings_after_config_drift(self):
+        params = VideoParams(
+            video_subject="frozen tts",
+            voice_name="minimax:voice",
+            frozen_tts_identity={"provider": "minimax-tts", "model": "before"},
+            frozen_tts_settings={
+                "voice_name": "minimax:voice",
+                "model": "before",
+                "voice_rate": 1.1,
+                "voice_volume": 1.0,
+                "pitch": 2,
+            },
+        )
+        with (
+            patch.dict(tm.config.minimax_tts, {"model_id": "after", "pitch": 9}),
+            patch.object(tm.voice, "tts", return_value=object()) as synthesize,
+            patch.object(tm.voice, "get_audio_duration", return_value=2),
+            patch.object(tm, "_publish_narration_stage", create=True),
+        ):
+            result = tm.generate_audio("frozen-tts", params, "same script")
+
+        self.assertEqual(result[1], 2)
+        self.assertEqual(synthesize.call_args.kwargs["tts_settings"]["model"], "before")
+        self.assertEqual(synthesize.call_args.kwargs["tts_settings"]["pitch"], 2)
+
     def test_is_task_busy_covers_generation_and_cross_posting(self):
         """删除入口必须同时识别视频生成和跨平台发布的活跃状态。"""
         busy_tasks = (

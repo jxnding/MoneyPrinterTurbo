@@ -29,6 +29,15 @@ from app.services import (
 )
 from app.services import upload_post
 from app.services import state as sm
+from app.services.model_provenance import (
+    add_model_usage,
+    normalize_model_identity,
+    normalize_tts_settings,
+    resolve_effective_model,
+    resolve_tts_identity,
+    runtime_config_for_model_identity,
+    sanitize_model_usage,
+)
 from app.utils import file_security, utils
 
 
@@ -77,6 +86,13 @@ _VIDEO_MUSIC_PROVIDERS = {
         "display_name": "ElevenLabs",
     },
 }
+
+
+def _persist_model_usage(task_id: str, usage: list[dict] | None) -> None:
+    """Publish usage immediately after an attempted model stage."""
+    if usage is None:
+        return
+    sm.state.patch_task(task_id, model_usage=sanitize_model_usage(usage))
 
 
 def _get_video_music_prompt(params: VideoParams) -> str:
@@ -266,6 +282,9 @@ def _mark_task_failed(
     failure_details = {
         key: value for key, value in dict(details or {}).items() if key not in failure
     }
+    for key in ("model_identity", "model_usage"):
+        if existing_task and key in existing_task and key not in failure_details:
+            failure_details[key] = existing_task[key]
     failure.update(failure_details)
     sm.state.update_task(
         task_id,
@@ -278,19 +297,36 @@ def _mark_task_failed(
     return failure
 
 
-def generate_script(task_id, params):
+def generate_script(task_id, params, app_config=None, usage=None):
     logger.info("\n\n## generating video script")
     video_script = params.video_script.strip()
     if not video_script:
-        video_script = llm.generate_script(
-            video_subject=params.video_subject,
-            language=params.video_language,
-            paragraph_number=params.paragraph_number,
-            video_script_prompt=params.video_script_prompt,
-            custom_system_prompt=params.custom_system_prompt,
-        )
+        llm_kwargs = {
+            "video_subject": params.video_subject,
+            "language": params.video_language,
+            "paragraph_number": params.paragraph_number,
+            "video_script_prompt": params.video_script_prompt,
+            "custom_system_prompt": params.custom_system_prompt,
+        }
+        if app_config is not None:
+            llm_kwargs["app_config"] = app_config
+        if usage is not None:
+            llm_kwargs["usage"] = usage
+        try:
+            video_script = llm.generate_script(**llm_kwargs)
+        finally:
+            _persist_model_usage(task_id, usage)
     else:
         logger.debug(f"video script: \n{video_script}")
+        identity = resolve_effective_model(app_config)
+        add_model_usage(
+            usage,
+            stage="script",
+            provider=identity["provider"],
+            model=identity["model"],
+            used=False,
+        )
+        _persist_model_usage(task_id, usage)
 
     if not video_script:
         _mark_task_failed(task_id, "script", "failed to generate video script")
@@ -299,19 +335,27 @@ def generate_script(task_id, params):
     return video_script
 
 
-def generate_terms(task_id, params, video_script):
+def generate_terms(task_id, params, video_script, app_config=None, usage=None):
     logger.info("\n\n## generating video terms")
     video_terms = params.video_terms
     if not video_terms:
         # 开启素材按文案顺序匹配后，关键词本身也必须按脚本叙事顺序生成；
         # 否则后续即使顺序下载和顺序拼接，也只能复用一组全局主题词，
         # 无法改善“后面内容的画面提前出现”的问题。
-        video_terms = llm.generate_terms(
-            video_subject=params.video_subject,
-            video_script=video_script,
-            amount=8 if params.match_materials_to_script else 5,
-            match_script_order=params.match_materials_to_script,
-        )
+        terms_kwargs = {
+            "video_subject": params.video_subject,
+            "video_script": video_script,
+            "amount": 8 if params.match_materials_to_script else 5,
+            "match_script_order": params.match_materials_to_script,
+        }
+        if app_config is not None:
+            terms_kwargs["app_config"] = app_config
+        if usage is not None:
+            terms_kwargs["usage"] = usage
+        try:
+            video_terms = llm.generate_terms(**terms_kwargs)
+        finally:
+            _persist_model_usage(task_id, usage)
     else:
         if isinstance(video_terms, str):
             video_terms = [term.strip() for term in re.split(r"[,，]", video_terms)]
@@ -321,6 +365,15 @@ def generate_terms(task_id, params, video_script):
             raise ValueError("video_terms must be a string or a list of strings.")
 
         logger.debug(f"video terms: {utils.to_json(video_terms)}")
+        identity = resolve_effective_model(app_config)
+        add_model_usage(
+            usage,
+            stage="keywords",
+            provider=identity["provider"],
+            model=identity["model"],
+            used=False,
+        )
+        _persist_model_usage(task_id, usage)
 
     if not video_terms:
         _mark_task_failed(
@@ -341,11 +394,20 @@ def generate_terms(task_id, params, video_script):
     return video_terms
 
 
-def save_script_data(task_id, video_script, video_terms, params):
+def save_script_data(
+    task_id,
+    video_script,
+    video_terms,
+    params,
+    model_usage=None,
+    model_identity=None,
+):
     script_data = {
         "script": video_script,
         "search_terms": video_terms,
         "params": params,
+        "model_usage": sanitize_model_usage(model_usage),
+        "model_identity": normalize_model_identity(model_identity),
     }
     task_artifacts.write_script_data(task_id, script_data)
 
@@ -449,7 +511,7 @@ def _resolve_reusable_voice_preview(
     return preview_file, math.ceil(duration), sub_maker
 
 
-def generate_audio(task_id, params, video_script, voice_preview=None):
+def generate_audio(task_id, params, video_script, voice_preview=None, usage=None):
     """
     Generate audio for the video script.
     If a custom audio file is provided, it will be used directly.
@@ -477,6 +539,7 @@ def generate_audio(task_id, params, video_script, voice_preview=None):
         return None, None, None
 
     if not custom_audio_file:
+        identity = resolve_tts_identity(params.voice_name)
         reusable_preview = _resolve_reusable_voice_preview(
             task_id,
             params,
@@ -484,8 +547,22 @@ def generate_audio(task_id, params, video_script, voice_preview=None):
             voice_preview,
         )
         if reusable_preview:
+            add_model_usage(
+                usage,
+                stage="tts",
+                provider=identity["provider"],
+                model=identity["model"],
+                used=False,
+            )
             return reusable_preview
 
+        add_model_usage(
+            usage,
+            stage="tts",
+            provider=identity["provider"],
+            model=identity["model"],
+            used=not voice.is_no_voice(params.voice_name),
+        )
         logger.info("no custom audio file provided, using TTS to generate audio.")
         audio_file = path.join(utils.task_dir(task_id), "audio.mp3")
         sub_maker = voice.tts(
@@ -493,6 +570,9 @@ def generate_audio(task_id, params, video_script, voice_preview=None):
             voice_name=voice.parse_voice_name(params.voice_name),
             voice_rate=params.voice_rate,
             voice_file=audio_file,
+            tts_settings=normalize_tts_settings(
+                getattr(params, "frozen_tts_settings", None)
+            ),
         )
         if sub_maker is None:
             _mark_task_failed(
@@ -507,6 +587,13 @@ def generate_audio(task_id, params, video_script, voice_preview=None):
             return None, None, None
         return audio_file, audio_duration, sub_maker
     else:
+        add_model_usage(
+            usage,
+            stage="tts",
+            provider="custom-audio",
+            model="uploaded",
+            used=False,
+        )
         logger.info(f"using custom audio file: {custom_audio_file}")
         audio_duration = voice.get_audio_duration(custom_audio_file)
         if audio_duration == 0:
@@ -1170,9 +1257,41 @@ def _run_pipeline(
     stop_at: str = "video",
     voice_preview: dict | None = None,
     loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
+    app_config=None,
+    frozen_model_identity=None,
+    frozen_tts_identity=None,
+    frozen_tts_settings=None,
 ):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
+    usage = []
+    if app_config is None:
+        app_config = config.snapshot_config_with_pending(config.app)
+    app_config = runtime_config_for_model_identity(
+        app_config,
+        frozen_model_identity,
+    )
+    # Redis/API workers may carry the frozen values in explicit kwargs while
+    # older in-process callers carry them only in VideoParams.
+    if frozen_tts_identity is not None or frozen_tts_settings is not None:
+        params = params.model_copy(
+            update={
+                "frozen_tts_identity": frozen_tts_identity
+                or getattr(params, "frozen_tts_identity", None),
+                "frozen_tts_settings": frozen_tts_settings
+                or getattr(params, "frozen_tts_settings", None),
+            },
+            deep=True,
+        )
+    effective_model = resolve_effective_model(app_config)
+    # Capture provenance before any preflight can fail.  This also makes direct
+    # task-manager calls behave like API/WebUI submissions, whose initial state
+    # already contains the frozen identity.
+    sm.state.patch_task(
+        task_id,
+        model_identity=effective_model,
+        model_usage=[],
+    )
 
     # A stock-backed task that reaches the materials stage must validate every
     # selected key before script generation, audio, or subtitles.  Script/terms/
@@ -1227,7 +1346,10 @@ def _run_pipeline(
                 return _mark_task_failed(task_id, "preflight", str(exc))
 
     # 1. Generate script
-    video_script = generate_script(task_id, params)
+    script_kwargs = {}
+    if getattr(generate_script, "__module__", None) == __name__:
+        script_kwargs = {"app_config": app_config, "usage": usage}
+    video_script = generate_script(task_id, params, **script_kwargs)
     if not video_script or "Error: " in video_script:
         error = (
             video_script.removeprefix("Error: ").strip()
@@ -1240,14 +1362,22 @@ def _run_pipeline(
 
     if stop_at == "script":
         sm.state.update_task(
-            task_id, state=const.TASK_STATE_COMPLETE, progress=100, script=video_script
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            script=video_script,
+            model_identity=effective_model,
+            model_usage=sanitize_model_usage(usage),
         )
         return {"script": video_script}
 
     # 2. Generate terms
     video_terms = ""
     if params.video_source != "local":
-        video_terms = generate_terms(task_id, params, video_script)
+        terms_kwargs = {}
+        if getattr(generate_terms, "__module__", None) == __name__:
+            terms_kwargs = {"app_config": app_config, "usage": usage}
+        video_terms = generate_terms(task_id, params, video_script, **terms_kwargs)
         if not video_terms:
             return _mark_task_failed(
                 task_id,
@@ -1255,11 +1385,24 @@ def _run_pipeline(
                 "failed to generate video search terms",
             )
 
-    save_script_data(task_id, video_script, video_terms, params)
+    save_script_data(
+        task_id,
+        video_script,
+        video_terms,
+        params,
+        usage,
+        effective_model,
+    )
+    sm.state.patch_task(task_id, model_usage=sanitize_model_usage(usage))
 
     if stop_at == "terms":
         sm.state.update_task(
-            task_id, state=const.TASK_STATE_COMPLETE, progress=100, terms=video_terms
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            terms=video_terms,
+            model_identity=effective_model,
+            model_usage=sanitize_model_usage(usage),
         )
         return {"script": video_script, "terms": video_terms}
 
@@ -1271,6 +1414,17 @@ def _run_pipeline(
         params,
         video_script,
         voice_preview=voice_preview,
+        usage=usage,
+    )
+    sm.state.patch_task(
+        task_id,
+        model_identity=effective_model,
+        model_usage=sanitize_model_usage(usage),
+    )
+    task_artifacts.patch_script_data(
+        task_id,
+        model_identity=effective_model,
+        model_usage=sanitize_model_usage(usage),
     )
     if not audio_file:
         return _mark_task_failed(
@@ -1287,6 +1441,8 @@ def _run_pipeline(
             state=const.TASK_STATE_COMPLETE,
             progress=100,
             audio_file=audio_file,
+            model_identity=effective_model,
+            model_usage=sanitize_model_usage(usage),
         )
         return {"audio_file": audio_file, "audio_duration": audio_duration}
 
@@ -1301,6 +1457,8 @@ def _run_pipeline(
             state=const.TASK_STATE_COMPLETE,
             progress=100,
             subtitle_path=subtitle_path,
+            model_identity=effective_model,
+            model_usage=sanitize_model_usage(usage),
         )
         return {"subtitle_path": subtitle_path}
 
@@ -1327,6 +1485,8 @@ def _run_pipeline(
             state=const.TASK_STATE_COMPLETE,
             progress=100,
             materials=downloaded_videos,
+            model_identity=effective_model,
+            model_usage=sanitize_model_usage(usage),
         )
         return {"materials": downloaded_videos}
 
@@ -1390,6 +1550,8 @@ def _run_pipeline(
         "cross_post_error": None,
         "cross_post_owner": _cross_post_process_owner if should_cross_post else None,
         "warnings": generation_warnings or None,
+        "model_identity": effective_model,
+        "model_usage": sanitize_model_usage(usage),
     }
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
@@ -1422,6 +1584,10 @@ def start(
     stop_at: str = "video",
     voice_preview: dict | None = None,
     loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
+    app_config=None,
+    frozen_model_identity=None,
+    frozen_tts_identity=None,
+    frozen_tts_settings=None,
 ):
     """执行任务流水线，并确保未预期异常也会转换成可查询的失败状态。"""
     try:
@@ -1431,6 +1597,10 @@ def start(
             stop_at=stop_at,
             voice_preview=voice_preview,
             loomloom_video_request=loomloom_video_request,
+            app_config=app_config,
+            frozen_model_identity=frozen_model_identity,
+            frozen_tts_identity=frozen_tts_identity,
+            frozen_tts_settings=frozen_tts_settings,
         )
     except Exception as exc:
         logger.exception(

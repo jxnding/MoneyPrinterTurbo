@@ -2,12 +2,14 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
+from app.config import config
 from app.controllers.manager.base_manager import TaskQueueFullError
 from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.controllers.manager.redis_manager import RedisTaskManager
 from app.models import const
 from app.models.schema import VideoParams
 from app.services import task as task_service
+from app.services.state import MemoryState
 
 
 class TestInMemoryTaskManager(unittest.TestCase):
@@ -176,6 +178,133 @@ class TestRedisTaskManager(unittest.TestCase):
         self.assertEqual(decoded["func"], "start")
         self.assertEqual(decoded["kwargs"]["task_id"], "task-1")
         self.assertEqual(decoded["kwargs"]["params"]["video_subject"], "Coffee")
+
+    def test_enqueue_persists_only_frozen_model_identity(self):
+        """Redis payloads pin model selection without copying credentials/config."""
+        params = VideoParams(video_subject="Coffee")
+        task = {
+            "func": task_service.start,
+            "args": (),
+            "kwargs": {
+                "task_id": "task-secret-free",
+                "params": params,
+                "frozen_model_identity": {
+                    "provider": "openai",
+                    "model": "gpt-custom",
+                },
+            },
+        }
+
+        self.manager.enqueue(task)
+
+        _queue_name, payload = self.redis_client.rpush.call_args.args
+        decoded = json.loads(payload)
+        queued_kwargs = decoded["kwargs"]
+        self.assertEqual(
+            queued_kwargs["frozen_model_identity"],
+            {"provider": "openai", "model": "gpt-custom"},
+        )
+        self.assertNotIn("api_key", payload)
+        self.assertNotIn("base_url", payload)
+        self.assertNotIn("current-secret", payload)
+        self.assertNotIn("https://secret.example", payload)
+
+    def test_dequeued_task_uses_frozen_identity_after_global_config_changes(self):
+        """Execution pins provider/model while using only current credentials."""
+        params = VideoParams(
+            video_subject="Queued task",
+            video_source="local",
+            voice_name="no-voice",
+        )
+        task = {
+            "func": task_service.start,
+            "args": (),
+            "kwargs": {
+                "task_id": "queued-identity-execution",
+                "params": params,
+                "stop_at": "audio",
+                "frozen_model_identity": {
+                    "provider": "openai",
+                    "model": "frozen-model",
+                },
+            },
+        }
+        self.manager.enqueue(task)
+        _queue_name, payload = self.redis_client.rpush.call_args.args
+        self.redis_client.lpop.return_value = payload
+        queued = self.manager.dequeue()
+        state = MemoryState()
+        seen_configs = []
+
+        def fake_generate_script(**kwargs):
+            seen_configs.append(dict(kwargs["app_config"]))
+            task_service.add_model_usage(
+                kwargs["usage"],
+                stage="script",
+                provider=kwargs["app_config"]["llm_provider"],
+                model=kwargs["app_config"]["openai_model_name"],
+            )
+            return "queued script"
+
+        def fake_generate_audio(_task_id, _params, _video_script, *, usage, **_kwargs):
+            task_service.add_model_usage(
+                usage,
+                stage="tts",
+                provider="no-voice",
+                model="silent-audio",
+                used=False,
+            )
+            return "audio.mp3", 1, None
+
+        with (
+            patch.dict(
+                config.app,
+                {
+                    "llm_provider": "gemini",
+                    "gemini_model_name": "later-model",
+                    "openai_model_name": "later-openai-model",
+                    "openai_api_key": "current-secret",
+                    "openai_base_url": "https://current.example/v1",
+                },
+            ),
+            patch.object(task_service.llm, "generate_script", side_effect=fake_generate_script),
+            patch.object(task_service, "generate_audio", side_effect=fake_generate_audio),
+            patch.object(task_service.task_artifacts, "write_script_data"),
+            patch.object(task_service.task_artifacts, "patch_script_data"),
+            patch.object(task_service.sm, "state", state),
+        ):
+            result = queued["func"](**queued["kwargs"])
+
+        self.assertEqual(result["audio_file"], "audio.mp3")
+        self.assertEqual(len(seen_configs), 1)
+        self.assertEqual(seen_configs[0]["llm_provider"], "openai")
+        self.assertEqual(seen_configs[0]["openai_model_name"], "frozen-model")
+        self.assertEqual(seen_configs[0]["openai_api_key"], "current-secret")
+        self.assertEqual(seen_configs[0]["openai_base_url"], "https://current.example/v1")
+        task_state = state.get_task("queued-identity-execution")
+        self.assertEqual(
+            task_state["model_identity"],
+            {"provider": "openai", "model": "frozen-model"},
+        )
+        self.assertEqual(
+            task_state["model_usage"],
+            [
+                {
+                    "stage": "script",
+                    "provider": "openai",
+                    "model": "frozen-model",
+                    "used": True,
+                },
+                {
+                    "stage": "tts",
+                    "provider": "no-voice",
+                    "model": "silent-audio",
+                    "used": False,
+                },
+            ],
+        )
+        self.assertNotIn("current-secret", str(queued))
+        self.assertNotIn("current-secret", str(task_state))
 
     def test_dequeue_restores_function_and_video_params(self):
         """从 Redis 取出的任务应恢复可调用函数和 VideoParams 模型。"""

@@ -33,6 +33,7 @@ from app.models.schema import (
 from app.services import bgm as bgm_service
 from app.services import state as sm
 from app.services import task as tm
+from app.services.model_provenance import resolve_effective_model, resolve_effective_tts
 from app.utils import file_security, utils
 
 # 认证依赖项
@@ -200,15 +201,51 @@ def create_task(
     task_id = utils.get_uuid()
     request_id = base.get_task_id(request)
     try:
+        with config.runtime_config_lock():
+            frozen_model_identity = resolve_effective_model(
+                config.snapshot_config_with_pending(config.app)
+            )
+            if isinstance(body, (tm.VideoParams, SubtitleRequest, AudioRequest)):
+                frozen_tts_identity, frozen_tts_settings = resolve_effective_tts(
+                    body.voice_name,
+                    voice_rate=body.voice_rate,
+                    voice_volume=body.voice_volume,
+                )
+                body = body.model_copy(
+                    update={
+                        "frozen_tts_identity": frozen_tts_identity,
+                        "frozen_tts_settings": frozen_tts_settings,
+                    },
+                    deep=True,
+                )
+            else:
+                frozen_tts_identity = None
+                frozen_tts_settings = None
         task = {
             "task_id": task_id,
             "request_id": request_id,
             "params": body.model_dump(),
         }
+        # Keep the original state-creation call shape for integrations that
+        # observe task creation, then patch the secret-free provenance fields
+        # without placing any runtime config in the queue payload.
         sm.state.update_task(task_id)
+        sm.state.patch_task(
+            task_id,
+            model_identity=frozen_model_identity,
+            model_usage=[],
+        )
         try:
             task_manager.add_task(
-                tm.start, task_id=task_id, params=body, stop_at=stop_at
+                tm.start,
+                task_id=task_id,
+                params=body,
+                stop_at=stop_at,
+                frozen_model_identity=frozen_model_identity,
+                **({
+                    "frozen_tts_identity": frozen_tts_identity,
+                    "frozen_tts_settings": frozen_tts_settings,
+                } if frozen_tts_identity is not None else {}),
             )
         except Exception:
             # 状态记录在调度前创建，默认标记为 processing。如果调度器没能

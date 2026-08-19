@@ -66,10 +66,17 @@ class MemoryState(BaseState):
             progress = 100
 
         with self._lock:
+            previous = self._tasks.get(task_id, {})
+            preserved = {
+                key: previous[key]
+                for key in ("model_identity", "model_usage")
+                if key in previous and key not in kwargs
+            }
             self._tasks[task_id] = {
                 "task_id": task_id,
                 "state": state,
                 "progress": progress,
+                **preserved,
                 **kwargs,
             }
 

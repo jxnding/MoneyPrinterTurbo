@@ -417,7 +417,15 @@ def tts(
     voice_rate: float,
     voice_file: str,
     voice_volume: float = 1.0,
+    tts_settings: dict | None = None,
 ) -> Union[SubMaker, None]:
+    # Only values produced by model_provenance are accepted here.  The worker
+    # still reads current credentials/endpoints from config, while model and
+    # synthesis choices remain pinned to submission time.
+    tts_settings = tts_settings or {}
+    voice_name = str(tts_settings.get("voice_name") or voice_name)
+    voice_rate = tts_settings.get("voice_rate", voice_rate)
+    frozen_model = str(tts_settings.get("model") or "").strip()
     if is_no_voice(voice_name):
         duration_seconds = estimate_no_voice_duration(text)
         if not generate_silent_audio(duration_seconds, voice_file):
@@ -471,6 +479,16 @@ def tts(
         if len(parts) >= 2:
             voice_with_gender = parts[1]
             voice = voice_with_gender.split("-")[0]
+            if frozen_model or "style_prompt" in tts_settings:
+                return mimo_tts(
+                    text,
+                    voice,
+                    voice_rate,
+                    voice_file,
+                    voice_volume,
+                    model_name=frozen_model,
+                    style_prompt=tts_settings.get("style_prompt"),
+                )
             return mimo_tts(text, voice, voice_rate, voice_file, voice_volume)
         else:
             logger.error(f"Invalid mimo voice name format: {voice_name}")
@@ -478,6 +496,16 @@ def tts(
     elif is_minimax_voice(voice_name):
         voice_id = voice_name.split(":", 1)[1].strip()
         if voice_id:
+            if frozen_model or tts_settings:
+                return minimax_tts(
+                    text,
+                    voice_id,
+                    voice_rate,
+                    voice_file,
+                    voice_volume,
+                    model_id=frozen_model,
+                    settings=tts_settings,
+                )
             return minimax_tts(text, voice_id, voice_rate, voice_file, voice_volume)
         logger.error(f"Invalid MiniMax voice name format: {voice_name}")
         return None
@@ -486,6 +514,15 @@ def tts(
         parts = voice_name.split(":")
         if len(parts) >= 2:
             voice_id = parts[1]
+            if frozen_model:
+                return elevenlabs_tts(
+                    text,
+                    voice_id,
+                    voice_file,
+                    voice_rate,
+                    voice_volume,
+                    model_id=frozen_model,
+                )
             return elevenlabs_tts(text, voice_id, voice_file, voice_rate, voice_volume)
         else:
             logger.error(f"Invalid elevenlabs voice name format: {voice_name}")
@@ -497,6 +534,15 @@ def tts(
             chatterbox_voice = parts[1].strip()
             if chatterbox_voice.endswith(("-Female", "-Male")):
                 chatterbox_voice = chatterbox_voice.rsplit("-", 1)[0]
+            if frozen_model:
+                return chatterbox_tts(
+                    text,
+                    chatterbox_voice,
+                    voice_file,
+                    voice_rate,
+                    voice_volume,
+                    model_id=frozen_model,
+                )
             return chatterbox_tts(
                 text, chatterbox_voice, voice_file, voice_rate, voice_volume
             )
@@ -1241,6 +1287,8 @@ def mimo_tts(
     voice_rate: float,
     voice_file: str,
     voice_volume: float = 1.0,
+    model_name: str = "",
+    style_prompt: str | None = None,
 ) -> Union[SubMaker, None]:
     """
     使用 Xiaomi MiMo V2.5 TTS 生成语音。
@@ -1265,8 +1313,8 @@ def mimo_tts(
         return None
 
     base_url = config.app.get("mimo_base_url", "") or _MIMO_DEFAULT_BASE_URL
-    model_name = config.app.get("mimo_tts_model_name", "") or _MIMO_DEFAULT_TTS_MODEL
-    style_prompt = config.app.get(
+    model_name = model_name or config.app.get("mimo_tts_model_name", "") or _MIMO_DEFAULT_TTS_MODEL
+    style_prompt = style_prompt or config.app.get(
         "mimo_tts_style_prompt",
         "请用自然、清晰、适合短视频旁白的语气朗读。",
     )
@@ -1500,19 +1548,27 @@ def _write_validated_minimax_audio(audio_bytes: bytes, voice_file: str) -> float
             os.remove(temp_path)
 
 
-def minimax_tts(text: str, voice_id: str, voice_rate: float, voice_file: str, voice_volume: float = 1.0) -> Union[SubMaker, None]:
+def minimax_tts(
+    text: str,
+    voice_id: str,
+    voice_rate: float,
+    voice_file: str,
+    voice_volume: float = 1.0,
+    model_id: str = "",
+    settings: dict | None = None,
+) -> Union[SubMaker, None]:
     """Generate speech with the synchronous MiniMax T2A HTTP API."""
     text, voice_id = (text or "").strip(), (voice_id or "").strip()
     if not text or not voice_id:
         logger.error("MiniMax TTS requires text and a voice ID")
         return None
-    settings = config.minimax_tts
+    settings = {**config.minimax_tts, **(settings or {})}
     api_key = get_minimax_tts_api_key()
     if not api_key:
         logger.error("MiniMax TTS API key is not set")
         return None
     url = get_minimax_tts_endpoint()
-    model = str(settings.get("model_id", MINIMAX_TTS_DEFAULT_MODEL) or MINIMAX_TTS_DEFAULT_MODEL).strip()
+    model = str(model_id or settings.get("model_id", MINIMAX_TTS_DEFAULT_MODEL) or MINIMAX_TTS_DEFAULT_MODEL).strip()
     if model not in MINIMAX_TTS_MODELS:
         logger.error(f"Unsupported MiniMax TTS model: {model}")
         return None

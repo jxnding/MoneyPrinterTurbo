@@ -103,6 +103,11 @@ class VideoParams(BaseModel):
     voice_name: Optional[str] = ""
     voice_volume: Optional[float] = 1.0
     voice_rate: Optional[float] = 1.0
+    # Submission-time, secret-free TTS provenance.  These fields are populated
+    # by the API/WebUI boundary and are also serialized by Redis workers.  They
+    # deliberately do not contain API keys, endpoints, or config snapshots.
+    frozen_tts_identity: Optional[dict[str, str]] = None
+    frozen_tts_settings: Optional[dict[str, Any]] = None
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
@@ -163,6 +168,8 @@ class SubtitleRequest(BaseModel):
     voice_name: Optional[str] = "zh-CN-XiaoxiaoNeural-Female"
     voice_volume: Optional[float] = 1.0
     voice_rate: Optional[float] = 1.2
+    frozen_tts_identity: Optional[dict[str, str]] = None
+    frozen_tts_settings: Optional[dict[str, Any]] = None
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
@@ -184,6 +191,8 @@ class AudioRequest(BaseModel):
     voice_name: Optional[str] = "zh-CN-XiaoxiaoNeural-Female"
     voice_volume: Optional[float] = 1.0
     voice_rate: Optional[float] = 1.2
+    frozen_tts_identity: Optional[dict[str, str]] = None
+    frozen_tts_settings: Optional[dict[str, Any]] = None
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
@@ -296,6 +305,12 @@ class TaskStatusData(BaseModel):
     task_id: str
     state: int
     progress: int = 0
+    # Stable, secret-free model provenance.  These fields intentionally contain
+    # only the provider/model IDs selected for the task and the stages that were
+    # actually (or intentionally not) used; credentials, URLs and config dumps
+    # never cross the public status boundary.
+    model_identity: Optional[dict[str, str]] = None
+    model_usage: Optional[List[dict[str, Any]]] = None
     videos: Optional[List[str]] = None
     combined_videos: Optional[List[str]] = None
     failed_stage: Optional[str] = None

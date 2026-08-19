@@ -46,6 +46,7 @@ from app.services import bgm as bgm_service
 from app.services import (
     cache_manager,
     font_preview,
+    font_recommendation,
     llm,
     loomloom,
     video,
@@ -1461,6 +1462,17 @@ def _apply_pending_task_restore():
     st.session_state["subtitle_enabled_checkbox"] = bool(
         params.get("subtitle_enabled", True)
     )
+    # Recommendation provenance is intentionally not restored from params or
+    # history.  A restored/API task can select a font, but only this session's
+    # successful Suggest Font action may create trusted ephemeral metadata.
+    for key in (
+        "font_suggestion_reason",
+        "font_suggestion_provider",
+        "font_suggestion_model",
+        "font_suggestion_name",
+        "font_suggestion_used",
+    ):
+        st.session_state.pop(key, None)
     _set_stable_widget_value("font_name_select", params.get("font_name") or "")
     _set_stable_widget_value(
         "subtitle_position_select", params.get("subtitle_position") or "bottom"
@@ -5213,6 +5225,53 @@ def _render_subtitle_settings(panel, params):
             _set_runtime_config("ui", "subtitle_enabled", params.subtitle_enabled)
             subtitle_settings_disabled = not params.subtitle_enabled
             font_names = get_all_fonts()
+            subtitle_preview_text = params.video_script or params.video_subject
+            if not subtitle_settings_disabled and st.button(
+                tr("Suggest Font"),
+                key="suggest_subtitle_font",
+                use_container_width=True,
+                type="secondary",
+                icon=":material/auto_awesome:",
+            ):
+                try:
+                    catalog = font_preview.font_catalog(font_names)
+                    recommendation_provenance = {}
+                    recommendation = _run_llm_read_operation(
+                        "recommend_font",
+                        lambda app_config_snapshot: font_recommendation.recommend_font(
+                            subject=params.video_subject,
+                            script=params.video_script,
+                            language=params.video_language,
+                            app_config=app_config_snapshot,
+                            catalog=catalog,
+                            provenance=recommendation_provenance,
+                        ),
+                    )
+                    suggested_name = recommendation["font_name"]
+                    if suggested_name not in font_names:
+                        raise font_recommendation.FontRecommendationError(
+                            "model selected an unavailable bundled font"
+                        )
+                    _set_stable_widget_value("font_name_select", suggested_name)
+                    st.session_state["font_suggestion_name"] = suggested_name
+                    st.session_state["font_suggestion_reason"] = recommendation[
+                        "reason"
+                    ]
+                    st.session_state["font_suggestion_used"] = bool(
+                        recommendation_provenance.get("used", True)
+                    )
+                    st.session_state["font_suggestion_provider"] = (
+                        recommendation_provenance.get("provider") or ""
+                    )
+                    st.session_state["font_suggestion_model"] = (
+                        recommendation_provenance.get("model") or ""
+                    )
+                    st.rerun(scope="app")
+                except Exception as exc:
+                    logger.warning(f"font recommendation failed: {exc}")
+                    st.error(
+                        tr("Font Suggestion Failed").format(error=str(exc))
+                    )
             saved_font_name = config.ui.get(
                 "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
             )
@@ -5226,6 +5285,19 @@ def _render_subtitle_settings(panel, params):
                 key="font_name_select",
                 disabled=subtitle_settings_disabled,
             )
+            suggested_font_name = st.session_state.get("font_suggestion_name", "")
+            if suggested_font_name and params.font_name != suggested_font_name:
+                st.session_state.pop("font_suggestion_reason", None)
+                st.session_state.pop("font_suggestion_provider", None)
+                st.session_state.pop("font_suggestion_model", None)
+                st.session_state.pop("font_suggestion_name", None)
+                st.session_state.pop("font_suggestion_used", None)
+            if st.session_state.get("font_suggestion_reason"):
+                st.caption(
+                    tr("Font Suggestion Reason").format(
+                        reason=st.session_state["font_suggestion_reason"]
+                    )
+                )
             _set_runtime_config("ui", "font_name", params.font_name)
 
             subtitle_positions = [
@@ -5428,7 +5500,6 @@ def _render_subtitle_settings(panel, params):
                 # 不阻止生成。用户可以根据实际视觉需求决定是否继续。
                 st.warning(tr("Subtitle Colors Are Indistinguishable"))
 
-            subtitle_preview_text = params.video_script or params.video_subject
             selected_font_path = os.path.join(font_dir, params.font_name)
             if (
                 params.subtitle_enabled
@@ -5472,6 +5543,24 @@ def _render_subtitle_settings(panel, params):
                 use_container_width=True,
             ):
                 st.toast(tr("Default Subtitle Settings Restored"))
+
+
+def _trusted_font_recommendation_for_submission(params):
+    """Return ephemeral provenance only for the current session's suggestion."""
+    suggested_name = str(st.session_state.get("font_suggestion_name") or "").strip()
+    if not suggested_name or suggested_name != str(params.font_name or "").strip():
+        return None
+    provider = str(st.session_state.get("font_suggestion_provider") or "").strip()
+    model = str(st.session_state.get("font_suggestion_model") or "").strip()
+    reason = str(st.session_state.get("font_suggestion_reason") or "").strip()
+    if not provider or not model or not reason:
+        return None
+    return {
+        "font_name": suggested_name,
+        "provider": provider,
+        "model": model,
+        "used": bool(st.session_state.get("font_suggestion_used", True)),
+    }
 
 
 def _render_generation_controls(
@@ -5753,12 +5842,16 @@ def _render_generation_controls(
             st.toast(tr("Generating Video"))
             logger.info(tr("Start Generating Video"))
             logger.info(utils.to_json(params))
+            trusted_font_recommendation = _trusted_font_recommendation_for_submission(
+                params
+            )
             webui_task.submit_generation(
                 task_id=task_id,
                 params=params,
                 capture_logs=not config.ui.get("hide_log", False),
                 voice_preview=reusable_voice_preview,
                 loomloom_video_request=loomloom_video_request,
+                trusted_font_recommendation=trusted_font_recommendation,
             )
             if loomloom_video_request is not None:
                 # 一个报价只允许提交一次。后台请求自带稳定幂等 ID；提交成功后

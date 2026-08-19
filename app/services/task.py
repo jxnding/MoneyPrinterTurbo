@@ -35,6 +35,7 @@ from app.services import state as sm
 from app.services import cancellation
 from app.services.model_provenance import (
     add_model_usage,
+    normalize_font_recommendation_metadata,
     normalize_model_identity,
     normalize_tts_settings,
     resolve_effective_model,
@@ -1987,6 +1988,7 @@ def _run_pipeline(
     frozen_model_identity=None,
     frozen_tts_identity=None,
     frozen_tts_settings=None,
+    trusted_font_recommendation=None,
 ):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
     _checkpoint(task_id, "pipeline:before")
@@ -2012,6 +2014,22 @@ def _run_pipeline(
             deep=True,
         )
     effective_model = resolve_effective_model(app_config)
+    trusted_recommendation = normalize_font_recommendation_metadata(
+        trusted_font_recommendation
+    )
+    if (
+        trusted_recommendation
+        and trusted_recommendation["font_name"] == str(params.font_name or "")
+        and trusted_recommendation["provider"] == effective_model["provider"]
+        and trusted_recommendation["model"] == effective_model["model"]
+    ):
+        add_model_usage(
+            usage,
+            stage="font_recommendation",
+            provider=trusted_recommendation["provider"],
+            model=trusted_recommendation["model"],
+            used=trusted_recommendation.get("used", True),
+        )
     # Capture provenance before any preflight can fail.  This also makes direct
     # task-manager calls behave like API/WebUI submissions, whose initial state
     # already contains the frozen identity.
@@ -2020,7 +2038,7 @@ def _run_pipeline(
         state=const.TASK_STATE_PROCESSING,
         progress=5,
         model_identity=effective_model,
-        model_usage=[],
+        model_usage=sanitize_model_usage(usage),
         parent_task_id=parent_task_id,
         reused_stages=[],
     )
@@ -2368,6 +2386,7 @@ def start(
     frozen_model_identity=None,
     frozen_tts_identity=None,
     frozen_tts_settings=None,
+    trusted_font_recommendation=None,
 ):
     """执行任务流水线，并确保未预期异常也会转换成可查询的失败状态。"""
     parent_task_id = getattr(params, "reuse_from_task_id", None)
@@ -2396,6 +2415,7 @@ def start(
             frozen_model_identity=frozen_model_identity,
             frozen_tts_identity=frozen_tts_identity,
             frozen_tts_settings=frozen_tts_settings,
+            trusted_font_recommendation=trusted_font_recommendation,
         )
     except cancellation.TaskCancelled as exc:
         logger.info(f"task canceled cooperatively: task_id={task_id}, stage={exc.stage}")

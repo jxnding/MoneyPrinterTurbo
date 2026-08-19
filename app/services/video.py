@@ -1018,8 +1018,19 @@ def subtitle_colors_are_indistinguishable(params: VideoParams) -> bool:
 
 
 @lru_cache(maxsize=64)
-def _subtitle_font_supports_sample(font_path: str, sample: str) -> bool:
+def _subtitle_font_supports_sample(
+    font_path: str,
+    sample: str,
+    fail_closed: bool = False,
+    font_mtime_ns: int = 0,
+    font_size: int = 0,
+) -> bool:
     """检查字体是否包含样本文字需要的字形，并缓存重复检查结果。"""
+    # File-version values participate in the lru_cache key. The glyph loop does
+    # not otherwise need them, but retaining them in this private signature
+    # ensures replacing a bundled font at the same path invalidates old strict
+    # recommendation results.
+    del font_mtime_ns, font_size
     try:
         font = ImageFont.truetype(font_path, 30)
         missing_mask = font.getmask("\U0010ffff")
@@ -1039,23 +1050,52 @@ def _subtitle_font_supports_sample(font_path: str, sample: str) -> bool:
                 return False
         return True
     except Exception as e:
-        # 字体探测失败不应阻止用户生成；保留日志供环境兼容问题排查。
+        # Existing subtitle warnings remain non-blocking, while recommendation
+        # validation opts into fail-closed behavior for corrupt/unreadable fonts.
         logger.warning(f"failed to inspect subtitle font glyphs: {font_path}, {e}")
-        return True
+        return not fail_closed
 
 
-def subtitle_font_supports_text(font_path: str, text: str) -> bool:
-    """检查字体能否绘制文本中的字母和数字，忽略空白及标点符号。"""
+def subtitle_font_supports_text(
+    font_path: str,
+    text: str,
+    *,
+    include_punctuation: bool = False,
+    fail_closed: bool = False,
+) -> bool:
+    """Check unique text glyphs, optionally including punctuation/Unicode marks.
+
+    The regular UI warning keeps its historical letter/number behavior. Strict
+    callers such as font recommendations can include every non-whitespace
+    character and fail closed when a bundled font cannot be read.
+    """
     sample = "".join(
         dict.fromkeys(
             char
             for char in str(text or "")
-            if unicodedata.category(char)[0] in {"L", "N"}
+            if not char.isspace()
+            and (
+                include_punctuation
+                or unicodedata.category(char)[0] in {"L", "N"}
+            )
         )
-    )[:64]
+    )
     if not sample:
         return True
-    return _subtitle_font_supports_sample(font_path, sample)
+    try:
+        font_stat = os.stat(font_path)
+        font_mtime_ns = int(font_stat.st_mtime_ns)
+        font_size = int(font_stat.st_size)
+    except OSError:
+        font_mtime_ns = 0
+        font_size = 0
+    return _subtitle_font_supports_sample(
+        font_path,
+        sample,
+        fail_closed,
+        font_mtime_ns,
+        font_size,
+    )
 
 
 def generate_video(
